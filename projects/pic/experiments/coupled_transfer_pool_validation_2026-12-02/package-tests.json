@@ -1,0 +1,28 @@
+{
+  "revision": "f2382e4e9cde2fa807bc0a0789285b9a6c7f7246",
+  "data": "unit and native-entry regression suites",
+  "tests": [
+    "tests/unit/test_cross_slot_reorientation.py",
+    "tests/unit/test_planned_duplicates.py",
+    "tests/unit/test_discovery_pipeline.py",
+    "tests/unit/test_system_redundancy.py",
+    "tests/unit/test_fitted_frequencies.py",
+    "tests/unit/test_multisample_api.py",
+    "tests/unit/test_multisample_fit.py",
+    "tests/unit/test_per_trajectory_token_tensors.py",
+    "tests/unit/test_weak_rows.py",
+    "tests/unit/test_nsga_engine.py",
+    "tests/unit/test_moeadd_levels.py"
+  ],
+  "status": 0,
+  "counts": {
+    "passed": 304,
+    "warnings": 149
+  },
+  "seconds": 267.0969742999878,
+  "finished_utc": "2026-12-02T18:19:00.687252+00:00",
+  "host_cpu_cap_percent": 12.0,
+  "logical_cpus": [
+    7
+  ]
+}
