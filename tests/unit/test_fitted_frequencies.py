@@ -162,6 +162,14 @@ def test_blind_axis_product_uses_native_quadrature_and_exact_frequency_keys():
                for t in store['lib'] if all(f.label in ('sin','cos') for f in t.structure))
     trial = ToneColumn(rows, 0, 'u', term)
     np.testing.assert_allclose(trial([2., 2.]), rows.columns(term, 'u')[0], atol=1e-14)
+    # Reuse each axis layout on a new buffer, then on a noncontiguous view.
+    # Taking a view into a larger buffer also exercises a nonzero starting offset.
+    shifted = np.concatenate([field, -field])[len(field):]
+    for values in (field, shifted, field[:, ::-1]):
+        for axis, kernel in enumerate(trial.kernels):
+            windows = np.lib.stride_tricks.sliding_window_view(values, len(kernel), axis=axis)
+            expected = (windows[::2] if axis == 0 else windows[:, ::2]) @ kernel
+            np.testing.assert_array_equal(trial.integrate(values, axis), expected)
     factor = term.structure[0]
     first = term.factors_labels
     original_column = rows.columns(term, 'u')[0]

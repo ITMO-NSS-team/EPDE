@@ -107,6 +107,7 @@ class ToneColumn:
         kernels = wf.window_kernels(plan.ms, fields.steps, plan.q, (0,) * fields.D)
         self.kernels = [k[0] for k in kernels]
         self.strides = plan.ss
+        self._window_layouts = {}
         self.active = sorted({axis for _, axis, _ in self.tones})
         if self.base is not None:
             for axis in range(fields.D):
@@ -117,12 +118,22 @@ class ToneColumn:
         kernel = self.kernels[axis]
         # Pure tone factors are 1D even on a multidimensional field.
         dimension = 0 if values.ndim == 1 else axis
-        slices = [slice(None)] * values.ndim
-        slices[dimension] = slice(None, None, self.strides[axis])
+        step = slice(None, None, self.strides[axis])
         if len(kernel) == 1:  # the pointwise measurement is the identity
-            return values[tuple(slices)]
-        windows = np.lib.stride_tricks.sliding_window_view(values, len(kernel), axis=dimension)
-        return windows[tuple(slices)] @ kernel
+            return values[(slice(None),) * dimension + (step,)]
+        # Frequency trials change the samples but use the same quadrature. Rebind
+        # the validated window layout to the current buffer without retaining it.
+        key = (axis, values.shape, values.strides, values.itemsize) if values.flags.c_contiguous else None
+        layout = self._window_layouts.get(key)
+        if layout is None:
+            windows = np.lib.stride_tricks.sliding_window_view(values, len(kernel), axis=dimension)
+            windows = windows[(slice(None),) * dimension + (step,)]
+            if key is not None:
+                self._window_layouts[key] = windows.shape, windows.strides
+        else:
+            shape, strides = layout
+            windows = np.ndarray(shape, dtype=values.dtype, buffer=values, strides=strides)
+        return windows @ kernel
 
     def __call__(self, frequencies):
         factors = {}
