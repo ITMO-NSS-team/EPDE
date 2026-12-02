@@ -18,13 +18,14 @@ from filelock import FileLock
 HERE = Path(__file__).resolve().parent
 FIXTURE = HERE.parent / 'coupled_transfer_release_2026-12-02' / 'native_baseline.json.gz'
 RUNNERS = ('campaign.py', 'worker.py', 'verify_release.py', 'export_baseline.py',
-           'scan_trace.py', 'audit_scan_trace.py')
+           'scan_trace.py', 'audit_scan_trace.py', 'lorenz_identity/identity_hits.py',
+           'lorenz_identity/identity_info.py', 'lorenz_identity/lorenz_context.py', 'lorenz_identity/rescore.py')
 DEPENDENCIES = {
     'live_confirmation_2026-12-01': ('score.py', 'score_ns.py', 'verify.py'),
     'exact_fit_reuse_2026-12-02': ('counters.py',),
     'frequency_grammar_2026-11-30': ('cpu_slot.py',),
     'complementary_windows_2026-11-24': ('cpu_limit.py',),
-    'history_patience_2026-11-30': ('catalog.py',),
+    'history_patience_2026-11-30': ('catalog.py', 'lorenz_registry.py'),
     'continuity_gate_2026-11-28': ('gate.py',),
     'ns_selection_confirmation_2026-11-24': ('continuity_axes.py',),
 }

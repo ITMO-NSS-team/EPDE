@@ -1,11 +1,14 @@
 # These benchmark files are sealed with SHA-256 over their original LF bytes.
 coupled_transfer_pool_validation_2026-12-02/*.py text eol=lf
+coupled_transfer_pool_validation_2026-12-02/lorenz_identity/*.py text eol=lf
+coupled_transfer_pool_validation_2026-12-02/lorenz_identity/parity_fixture.json text eol=lf
 coupled_transfer_release_2026-12-02/verify_observations.py text eol=lf
 complementary_windows_2026-11-24/cpu_limit.py text eol=lf
 continuity_gate_2026-11-28/gate.py text eol=lf
 exact_fit_reuse_2026-12-02/counters.py text eol=lf
 frequency_grammar_2026-11-30/cpu_slot.py text eol=lf
 history_patience_2026-11-30/catalog.py text eol=lf
+history_patience_2026-11-30/lorenz_registry.py text eol=lf
 live_confirmation_2026-12-01/score.py text eol=lf
 live_confirmation_2026-12-01/score_ns.py text eol=lf
 live_confirmation_2026-12-01/verify.py text eol=lf

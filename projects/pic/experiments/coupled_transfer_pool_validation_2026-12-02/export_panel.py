@@ -21,6 +21,9 @@ BEGIN = '<!-- verified release panel start -->'
 END = '<!-- verified release panel end -->'
 POOLS = direct.POOLS
 OUTCOMES = ('gain', 'loss', 'both', 'neither')
+CURRENT_FORMAT = 2
+BASIC_MEMBERS = {'native_baseline.json.gz', 'release-candidates.jsonl', 'direct-pairs.jsonl',
+                 'roster-and-status.json', 'paired-by-dataset.csv'}
 SCAN_PHASES = ('exact_duplicate', 'compatible_support', 'incompatible_support', 'legal_target',
                'target_conflict', 'target_related_rhs', 'offered')
 
@@ -203,11 +206,17 @@ def verify(path, expected_commit=None, expected_sha256=None):
         manifest = json.loads(bundle.read('manifest.json'))
         package = manifest['source']['package_sha256']
         commit = manifest['release_commit']
-        direct.require(manifest['format'] == 1 and re.fullmatch('[0-9a-f]{64}', package)
-                       and re.fullmatch('[0-9a-f]{40}', commit), 'Invalid release identity')
+        version = manifest['format']
+        direct.require(type(version) is int and version in (1, CURRENT_FORMAT), 'Unknown evidence format')
+        direct.require(re.fullmatch('[0-9a-f]{64}', package) and re.fullmatch('[0-9a-f]{40}', commit),
+                       'Invalid release identity')
         direct.require((expected_commit is None or commit == expected_commit) and
                        (expected_sha256 is None or package == expected_sha256), 'Unexpected bundle source')
-        direct.require(set(manifest['data_sha256']) == set(bundle.namelist()) - {'manifest.json'}, 'Missing ZIP member checksum')
+        members = BASIC_MEMBERS if version == 1 else BASIC_MEMBERS | {'scan-windows.csv'}
+        names = bundle.namelist()
+        direct.require(len(names) == len(set(names)) and set(names) == members | {'manifest.json'},
+                       f'Wrong members for format {version}; expected {sorted(members)} and manifest.json')
+        direct.require(set(manifest['data_sha256']) == members, 'Missing ZIP member checksum')
         for name, expected in manifest['data_sha256'].items():
             with bundle.open(name) as stream:
                 direct.require(file_digest(stream, 'sha256').hexdigest() == expected, f'Invalid bundle checksum for {name}')
@@ -227,9 +236,15 @@ def verify(path, expected_commit=None, expected_sha256=None):
                            and row['receipt']['package_sha256'] == manifest['source']['package_sha256']
                            and row['receipt']['treatment'] == arm, 'Invalid candidate identity or receipt')
             observations[ident] = coverage(c)
-            direct.require(registered_scan_window(row['clocked_scan_verification'], c['first_events'])
-                           == row['opportunities']['registered_scan_window'], 'Portable scan-window mismatch')
-            scan_rows.append(scan_row(row))
+            if version == CURRENT_FORMAT:
+                direct.require('clocked_scan_verification' in row and 'registered_scan_window' in row['opportunities'],
+                               'Missing required format 2 clocked scan evidence')
+                direct.require(registered_scan_window(row['clocked_scan_verification'], c['first_events'])
+                               == row['opportunities']['registered_scan_window'], 'Portable scan-window mismatch')
+                scan_rows.append(scan_row(row))
+            else:
+                direct.require('clocked_scan_verification' not in row and 'registered_scan_window' not in row['opportunities'],
+                               'Clocked scan evidence requires format 2')
             counts = inspect_fronts(c)
             candidate_fronts[ident] = {pool: sha256(line(c['fronts'][pool])).hexdigest() for pool in counts}
         expected = {(arm, key) for arm, cases in statuses.items() for key, s in cases.items() if s['status'] == 'verified'}
@@ -251,7 +266,8 @@ def verify(path, expected_commit=None, expected_sha256=None):
                        'Direct pair roster differs from verified receipts')
         counts = tally(native, off_keys, observations)
         direct.require(csv_bytes(counts) == bundle.read('paired-by-dataset.csv'), 'Paired table differs')
-        direct.require(csv_bytes(scan_rows, SCAN_FIELDS) == bundle.read('scan-windows.csv'), 'Scan table differs')
+        if version == CURRENT_FORMAT:
+            direct.require(csv_bytes(scan_rows, SCAN_FIELDS) == bundle.read('scan-windows.csv'), 'Scan table differs')
         direct.require(manifest['verified_cases'] == len(observations) and manifest['direct_pairs'] == len(paired),
                        'Manifest totals differ')
     return manifest, counts
@@ -306,7 +322,7 @@ def export(root, path, fixture, commit, package):
                                ('roster-and-status.json', line(statuses))):
                 out.writestr(name, data)
                 digests[name] = sha256(data).hexdigest()
-            out.writestr('manifest.json', line(dict(format=1, source=source, release_commit=commit, data_sha256=digests,
+            out.writestr('manifest.json', line(dict(format=CURRENT_FORMAT, source=source, release_commit=commit, data_sha256=digests,
                 verified_cases=len(observed), direct_pairs=n_pairs,
                 units='Three optimizer seeds per dataset and noise level on one supplied full trajectory.',
                 causal_scope='Only same-release on/off isolates the switch. Scoped first fits and exact recipient-preserving handovers support direct attribution. The archives omit repeated occurrence identities outside attempts.',
@@ -437,7 +453,8 @@ def main():
         print('Resource readback', json.dumps(policy), flush=True)
     if args.verify:
         manifest, _ = verify(args.verify, args.commit, args.package_sha256)
-        print('Verified', manifest['verified_cases'], 'release receipts and', manifest['direct_pairs'], 'direct pairs.')
+        print(f"Verified format {manifest['format']}, {manifest['verified_cases']} release receipts, "
+              f"{manifest['direct_pairs']} direct pairs.")
         return
     if not args.root or not args.commit or not args.package_sha256:
         parser.error('export requires --root, --commit and --package-sha256 from the selected enrollment')

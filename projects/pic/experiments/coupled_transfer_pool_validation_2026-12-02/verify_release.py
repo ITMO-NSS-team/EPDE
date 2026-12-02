@@ -4,6 +4,7 @@ import argparse
 from collections import Counter
 from functools import cache
 from importlib.util import module_from_spec, spec_from_file_location
+import os
 from pathlib import Path
 import sys
 from unittest.mock import patch
@@ -155,6 +156,9 @@ def link_proposals(archive, trace, details):
 
 
 def compare(checkout, folder, native, package_hash):
+    if native['identity']['dataset'] == 'lorenz':
+        os.environ['EPDE_HISTORICAL_OPERATOR_DIR'] = str(HERE / 'lorenz_identity')
+        os.environ['EPDE_HISTORICAL_SCORE_DATA'] = str(checkout / 'projects/pic/data')
     sys.path[:0] = [str(checkout), str(checkout / 'projects/pic'),
                     str(checkout / 'projects/pic/experiments/epoch_full_record_2026-11-23')]
     import epde
