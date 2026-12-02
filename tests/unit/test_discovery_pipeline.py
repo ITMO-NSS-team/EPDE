@@ -323,6 +323,37 @@ def test_multiple_trajectories_with_supplied_derivatives_and_input():
     assert [m['trajectory'] for m in snapshots[0].measurements] == ['fast', 'slow']
 
 
+@pytest.mark.parametrize('symbol', [('coordinate', 1), ('field', 'u', (1,))])
+def test_discover_rejects_stored_jet_axis_outside_the_observation_grid(symbol):
+    from epde import CacheStoredTokens
+
+    t = np.linspace(0.1, 8, 80)
+    data = TrajectoryData({'t': t}, {'u': np.sin(t), 'v': np.cos(t)}, trajectory_id='ode')
+    with search(evaluation_form='weak') as s:
+        family = CacheStoredTokens('stored', ['c'], {'c': t}, params_ranges={'power': (1, 1)},
+                                   meaningful=True, jet_symbols={'c': symbol})
+        with pytest.raises(ValueError, match=r"Trajectory 'ode'.*jet axis 1.*stored token 'c'.*1-dimensional grid"):
+            s.discover(data, additional_tokens=[family])
+
+
+def test_create_pool_binds_stored_jet_axis_to_different_record_grids():
+    from epde import CacheStoredTokens
+
+    def recording(key, shape):
+        axes = tuple(np.linspace(0, 2, n) for n in shape)
+        t, x, y = np.meshgrid(*axes, indexing='ij')
+        return TrajectoryData(dict(zip(('t', 'x', 'y'), axes)), {'u': np.sin(t + x + y)},
+                              external_inputs={'c': y}, trajectory_id=key)
+
+    with search() as s:
+        family = CacheStoredTokens('stored', ['c'], params_ranges={'power': (1, 1)}, meaningful=True,
+                                   jet_symbols={'c': ('coordinate', 2)})
+        samples = [recording('first', (11, 12, 13)), recording('second', (12, 13, 14))]
+        s.create_pool(samples, additional_tokens=[family], max_deriv_order=(1, 0, 0))
+        stored, = [item for item in s.pool.families if item.ftype == 'stored']
+        assert stored.status['jet_symbols'] == {'c': ('coordinate', 2)}
+
+
 def test_interrupted_checkpoint_write_preserves_previous_epoch(monkeypatch, tmp_path):
     from epde.interface.checkpoint import _Writer
     d = observations(engine='single')

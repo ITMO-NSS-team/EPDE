@@ -79,14 +79,16 @@ class _Jet(object):
         return self._values[key]
 
 
-def validated_jet_symbols(labels, symbols, ndim):
-    """Validate explicit declarations before a stored family enters the pool."""
+def validated_jet_symbols(labels, symbols, ndim=None):
+    """Validate declarations, including axis bounds when the grid is known."""
     if not isinstance(symbols, dict) or not set(symbols).issubset(labels):
         raise ValueError('jet_symbols must map declared token labels to symbols')
 
-    def axis(value):
-        if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or not 0 <= value < ndim:
-            raise ValueError(f'Invalid jet axis {value!r} for {ndim} dimensions')
+    def axis(label, value):
+        if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or value < 0:
+            raise ValueError(f'Invalid jet axis {value!r} for stored token {label!r}')
+        if ndim is not None and value >= ndim:
+            raise ValueError(f'Invalid jet axis {value!r} for stored token {label!r} on a {ndim}-dimensional grid')
         return int(value)
 
     result = {}
@@ -97,11 +99,11 @@ def validated_jet_symbols(labels, symbols, ndim):
         if kind == 'field' and len(symbol) == 3 and isinstance(symbol[1], str) and symbol[1]:
             if not isinstance(symbol[2], (list, tuple)):
                 raise ValueError('Field derivative axes must be a sequence')
-            result[label] = (kind, symbol[1], tuple(axis(a) for a in symbol[2]))
+            result[label] = (kind, symbol[1], tuple(axis(label, a) for a in symbol[2]))
         elif kind in ('coordinate', 'reciprocal') and len(symbol) == 2:
-            result[label] = (kind, axis(symbol[1]))
+            result[label] = (kind, axis(label, symbol[1]))
         elif kind in ('sin', 'cos') and len(symbol) == 3 and np.isfinite(float(symbol[2])):
-            result[label] = (kind, axis(symbol[1]), float(symbol[2]))
+            result[label] = (kind, axis(label, symbol[1]), float(symbol[2]))
         else:
             raise ValueError(f'Invalid jet symbol for {label}: {symbol!r}')
     return result

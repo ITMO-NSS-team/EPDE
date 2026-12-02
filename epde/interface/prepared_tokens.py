@@ -687,7 +687,8 @@ class CacheStoredTokens(CustomTokens):
     redundancy check. A field uses ('field', variable, derivative_axes), with
     an empty axis tuple for the field itself. Coordinates use ('coordinate', axis)
     or ('reciprocal', axis). Harmonics use ('sin', axis, frequency) or
-    ('cos', axis, frequency). Axis indices follow the observation grid.
+    ('cos', axis, frequency). Axis indices are checked against each observation
+    grid when the token family is bound to a search.
     For reciprocals the stored value must be zero where abs(x) <= 1e-12.
     Numerical fitting continues to read the supplied tensors.
     """
@@ -719,8 +720,7 @@ class CacheStoredTokens(CustomTokens):
 
         if jet_symbols is not None:
             from epde.operators.common.system_redundancy import validated_jet_symbols
-            self._token_family.status['jet_symbols'] = validated_jet_symbols(token_labels, jet_symbols,
-                                                                            dimensionality + 1)
+            self._token_family.status['jet_symbols'] = validated_jet_symbols(token_labels, jet_symbols)
 
     def upload(self, trajectory: Dict[str, np.ndarray], cache, traj_id: int = 0, *args, **kwargs) -> None:
         """``self`` was missing, so every call through ``Trajectory`` raised

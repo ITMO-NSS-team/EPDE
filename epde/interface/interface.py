@@ -1697,9 +1697,18 @@ class EpdeSearch(object):
 
     def _bind_token_families(self, families, trajectories):
         """Resolve search-dependent token settings before comparing or building pools."""
+        from epde.operators.common.system_redundancy import validated_jet_symbols
         from epde.structure.weak_rows import axes_of
         for index, family in enumerate(families):
             tf = (family if isinstance(family, TokenFamily) else family.token_family).for_search()
+            symbols = tf.status.get('jet_symbols')
+            if symbols is not None:
+                for trajectory in trajectories:
+                    ndim = len(trajectory._domain.initial_shape)
+                    try:
+                        validated_jet_symbols(tf.declared_tokens, symbols, ndim)
+                    except ValueError as exc:
+                        raise ValueError(f'Trajectory {trajectory.ID!r}: {exc}') from exc
             if hasattr(tf, '_auto_frequency_defaults'):
                 tf = TrigonometricTokens.bind_frequency_mode(tf, self._config.supports_frequency_fitting)
             if isinstance(family, TokenFamily):
