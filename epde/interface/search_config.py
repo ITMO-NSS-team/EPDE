@@ -990,6 +990,11 @@ class EvolutionConfig:
     (:func:`resolve_planned_duplicates`). An explicit ``'mutate'`` is refused
     unless ``niching`` resolves to ``'per_variable'``.
 
+    ``cross_slot_reorientation`` permits a fitted support from the other parent
+    to replace the first mutation of a duplicate assembled child. It applies
+    to plain weak NSGA-II with per-variable niching and ``planned_duplicates``
+    resolving to ``'mutate'``. ``False`` uses the ordinary mutation path.
+
     ``complementary_mating_prob`` is the probability that the second parent is
     drawn from the systems holding some equation's front where the first
     parent does not (e.g. an exact-v system for an exact-u one), so crossover
@@ -1030,6 +1035,7 @@ class EvolutionConfig:
     complementary_mating_prob: float = 0.0
     engine: str = 'moeadd'
     planned_duplicates: str = 'auto'
+    cross_slot_reorientation: bool = False
 
 
 #: How a multi-equation system survives and mates; see
@@ -1749,6 +1755,8 @@ def _check_types(resolved: dict) -> None:
         raise ValueError(
             'evolution.planned_duplicates must be one of {0}, instead got {1!r}.'.format(
                 list(PLANNED_DUPLICATES) + ['auto'], planned))
+    if not isinstance(resolved['evolution']['cross_slot_reorientation'], bool):
+        raise ValueError('evolution.cross_slot_reorientation must be a bool.')
     mating = resolved['evolution']['complementary_mating_prob']
     if isinstance(mating, bool) or not isinstance(mating, (int, float)) \
             or not 0.0 <= mating <= 1.0:

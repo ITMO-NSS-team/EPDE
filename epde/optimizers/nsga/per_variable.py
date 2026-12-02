@@ -36,6 +36,7 @@ representatives, identical points sharing one distance.
 
 Systems of one equation use the joint rules everywhere.
 """
+from contextvars import ContextVar
 from copy import deepcopy
 from types import SimpleNamespace
 
@@ -51,6 +52,10 @@ PLAN_STATUS = '_pv_plan_status'
 PLAN_DUPLICATE, PLAN_NEW = 'duplicate', 'new'
 #: Redraws of parent B while the assembled child repeats A, B or the history.
 PLAN_REDRAWS = 3
+
+# Optional provenance available while the native selector fits the edited offspring.
+observe_reorientation = ContextVar('epde_observe_cross_slot_reorientation', default=False)
+reorientation_origin = ContextVar('epde_cross_slot_reorientation_origin', default=None)
 
 
 def niching_per_variable(population) -> bool:
@@ -319,6 +324,103 @@ def _replace(vals, key, value) -> None:
         vals[key] = value
 
 
+def _term_signature(term):
+    return tuple(sorted((f.ftype, f.label, tuple(f.params)) for f in term.structure))
+
+
+def _same_fitted_equation(a, b):
+    """Compare actual ordered terms and coefficients, bypassing structural labels."""
+    from epde.operators.common.plain_fit import _fitted
+
+    return (_fitted(a) and _fitted(b)
+            and (a is b or (a.target_idx == b.target_idx and a.metaparameters == b.metaparameters
+                            and np.array_equal(a.weights_internal, b.weights_internal)
+                            and np.array_equal(a.weights_final, b.weights_final)
+                            and list(map(_term_signature, a.structure)) == list(map(_term_signature, b.structure)))))
+
+
+def _active_terms(equation):
+    target = equation.target_idx
+    return [term for idx, term in enumerate(equation.structure)
+            if idx == target or equation.weights_final[equation.weight_index(idx, target)] != 0]
+
+
+def _reorient_duplicate(A, kA, B, kB, keys, from_b):
+    """Reuse this first offspring attempt if the assembled fit exactly repeats a parent."""
+    from epde.interface.search_config import active_config, plain_kept_terms_cap, resolve_plain_params, target_axes_of
+    from epde.operators.common.plain_fit import _fitted, is_target_term, target_gene
+    from epde.operators.common.right_part_selection import _related_to_target
+
+    proposed = {k: (B if k == kB or k in from_b else A).vals[k] for k in keys}
+    for receiver, donor, receiver_start, donor_start in ((A, B, kA, kB), (B, A, kB, kA)):
+        if (all(A.vals[k] == receiver.vals[k] for k in A.vals.params_keys)
+                and all(_same_fitted_equation(proposed[k], receiver.vals[k]) for k in keys)):
+            break
+    else:
+        return None
+
+    _loop_stats.record('PerVariable.reorientation.exact_duplicate', 1, 1)
+    config = active_config()
+    params = resolve_plain_params(config)
+    term_cap = plain_kept_terms_cap(config.search_space.equation_terms_max_number)
+    # Use the mating planes to rotate the first examined source and destination.
+    offset, source_offset = keys.index(receiver_start), keys.index(donor_start)
+    sources = keys[source_offset:] + keys[:source_offset]
+    found_legal_target = False
+    for slot in keys[offset:] + keys[:offset]:
+        axes = target_axes_of(params, slot)
+        outgoing = receiver.vals[slot]
+        factor_setting = outgoing.metaparameters['max_factors_in_term']['value']
+        others = [receiver.vals[k] for k in keys if k != slot]
+        taken = {eq.target.factors_labels for eq in others}
+        occupied = {term.factors_labels for eq in others for term in eq.structure}
+        unchanged = {_term_signature(term) for term in _active_terms(outgoing)}
+        outgoing_target = _term_signature(outgoing.target)
+        for source_slot in sources:
+            source = donor.vals[source_slot]
+            if (source_slot == slot or not _fitted(source) or source.pool is not outgoing.pool
+                    or source.metaparameters['max_factors_in_term']['value'] != factor_setting):
+                continue
+            terms = _active_terms(source)
+            if not 2 <= len(terms) <= term_cap:
+                continue
+            conflicts_with_other_target = any(term.factors_labels in taken for term in terms)
+            signatures = tuple(map(_term_signature, terms))
+            same_support = unchanged == set(signatures)
+            for idx, target in enumerate(terms):
+                if not is_target_term(target, slot, params['plain_target'], axes):
+                    continue
+                if not found_legal_target:
+                    _loop_stats.record('PerVariable.reorientation.legal_target', 1, 1)
+                    found_legal_target = True
+                # These counters describe only candidates scanned before the first offer.
+                if conflicts_with_other_target or target.factors_labels in occupied:
+                    _loop_stats.record('PerVariable.reorientation.target_conflict', 1, 1)
+                    continue
+                if any(_related_to_target(term, target) for j, term in enumerate(terms) if j != idx):
+                    _loop_stats.record('PerVariable.reorientation.target_related_rhs', 1, 1)
+                    continue
+                if same_support and signatures[idx] == outgoing_target:
+                    continue
+                # A supplies chromosome parameters. For a proven duplicate of B those
+                # parameters and all of the assembled fits agree with B's.
+                child = deepcopy(receiver)
+                equation = child.vals[slot]
+                equation.structure = deepcopy(terms)
+                equation.reset_state(True)
+                equation._plain_genes = target_gene(equation.structure[idx])
+                child.reset_moeadd_state()
+                if observe_reorientation.get():
+                    from epde.optimizers.nsga.optimizer import _fitted_identity
+                    child._cross_slot_reorientation = dict(
+                        source_slot=source_slot, destination_slot=slot, source_system=_fitted_identity(donor),
+                        recipient_system=_fitted_identity(receiver), target=signatures[idx],
+                        rhs=signatures[:idx] + signatures[idx + 1:])
+                _loop_stats.record('PerVariable.reorientation.offered', 1, 1)
+                return child
+    return None
+
+
 def assemble(A, kA, B, kB, keys, from_b, planned_duplicate=False):
     """deepcopy(A) with B's equation at kB and at every key of ``from_b``; no fit, no target. It carries its
     plan status (:data:`PLAN_STATUS`) and skips its first mutation, unless ``planned_duplicate`` and
@@ -328,6 +430,13 @@ def assemble(A, kA, B, kB, keys, from_b, planned_duplicate=False):
     planned = resolve_planned_duplicates(
         config.evolution.planned_duplicates, config.evolution.niching,
         config.search_space.system_rps_mode, config.evolution.engine)
+    if (planned_duplicate and planned == 'mutate' and config.evolution.cross_slot_reorientation
+            and config.domain.evaluation_form == 'weak' and not config.solver.use_solver):
+        child = _reorient_duplicate(A, kA, B, kB, keys, from_b)
+        if child is not None:
+            child.__dict__[PLAN_STATUS] = PLAN_DUPLICATE
+            child.__dict__[SKIP_FIRST_MUTATION] = True
+            return child
     child = deepcopy(A)
     _replace(child.vals, kB, deepcopy(B.vals[kB]))
     for k in keys:

@@ -754,7 +754,7 @@ class OffspringUpdater(CompoundOperator):
             return self._update(objective, arguments)
 
     def _update(self, objective: ParetoLevels, arguments: dict):
-        from epde.optimizers.nsga.per_variable import take_plan_status
+        from epde.optimizers.nsga.per_variable import reorientation_origin, take_plan_status
         self_args, subop_args = self.parse_suboperator_args(arguments=arguments)
 
         while objective.unplaced_candidates:
@@ -800,8 +800,14 @@ class OffspringUpdater(CompoundOperator):
                 # and no two equations share an identical active structure),
                 # so no post-hoc ``enforce_rps_uniqueness`` retry loop is
                 # needed here.
-                self.suboperators['right_part_selector'].apply(objective=temp_offspring,
-                                                               arguments=subop_args['right_part_selector'])
+                origin = temp_offspring.__dict__.pop('_cross_slot_reorientation', None)
+                token = reorientation_origin.set(origin) if origin is not None else None
+                try:
+                    self.suboperators['right_part_selector'].apply(objective=temp_offspring,
+                                                                   arguments=subop_args['right_part_selector'])
+                finally:
+                    if token is not None:
+                        reorientation_origin.reset(token)
 
                 system = temp_offspring.equations_labels
                 if system in objective.history and self._swap_arrangement(temp_offspring, objective,

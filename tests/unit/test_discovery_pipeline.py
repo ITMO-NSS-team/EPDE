@@ -223,6 +223,8 @@ def engine_search(engine):
                        discrepancy_metric='wape', use_solver=False)
     elif engine.startswith('nsga2-'):
         options.update(evaluation_form=engine.split('-')[1], early_stopping_patience=1)
+        if engine == 'nsga2-weak-reorientation':
+            options.update(cross_slot_reorientation=True)
     elif engine != 'nsga2':
         options.update(engine='moeadd', system_rps_mode='repair', multiobjective_mode=engine != 'single')
     if engine == 'single':
@@ -243,7 +245,8 @@ def test_plain_fit_cache_preserves_front_history_and_random_draws(monkeypatch):
     assert discover() == cached
 
 
-@pytest.mark.parametrize('engine', ['nsga2', 'moeadd', 'single', 'nsga2-forward', 'nsga2-weak', 'nsga2-records'])
+@pytest.mark.parametrize('engine', ['nsga2', 'moeadd', 'single', 'nsga2-forward', 'nsga2-weak',
+                                    'nsga2-weak-reorientation', 'nsga2-records'])
 def test_checkpoint_continues_in_fresh_process(tmp_path, monkeypatch, engine):
     from epde.interface.checkpoint import EpochCheckpoint
     d = observations(engine=engine)
