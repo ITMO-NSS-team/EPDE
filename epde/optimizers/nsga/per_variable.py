@@ -56,6 +56,7 @@ PLAN_REDRAWS = 3
 # Optional provenance available while the native selector fits the edited offspring.
 observe_reorientation = ContextVar('epde_observe_cross_slot_reorientation', default=False)
 reorientation_origin = ContextVar('epde_cross_slot_reorientation_origin', default=None)
+reorientation_scan_observer = ContextVar('epde_cross_slot_reorientation_scan_observer', default=None)
 
 
 def niching_per_variable(population) -> bool:
@@ -328,6 +329,23 @@ def _term_signature(term):
     return tuple(sorted((f.ftype, f.label, tuple(f.params)) for f in term.structure))
 
 
+def _support_in_pool(terms, pool):
+    """Each factor must retain its uniquely bound family in the receiving pool."""
+    for term in terms:
+        for factor in term.structure:
+            receiver_families = [family for family in pool.families if factor.label in family.tokens]
+            if len(receiver_families) != 1:
+                return False
+            family = receiver_families[0]
+            if factor.ftype != family.ftype or factor.evaluator is not family._evaluator:
+                return False
+            if term.pool is not pool:
+                source_families = [candidate for candidate in term.pool.families if factor.label in candidate.tokens]
+                if len(source_families) != 1 or source_families[0] is not family:
+                    return False
+    return True
+
+
 def _same_fitted_equation(a, b):
     """Compare actual ordered terms and coefficients, bypassing structural labels."""
     from epde.operators.common.plain_fit import _fitted
@@ -336,7 +354,8 @@ def _same_fitted_equation(a, b):
             and (a is b or (a.target_idx == b.target_idx and a.metaparameters == b.metaparameters
                             and np.array_equal(a.weights_internal, b.weights_internal)
                             and np.array_equal(a.weights_final, b.weights_final)
-                            and list(map(_term_signature, a.structure)) == list(map(_term_signature, b.structure)))))
+                            and list(map(_term_signature, a.structure)) == list(map(_term_signature, b.structure))
+                            and _support_in_pool(a.structure, b.pool))))
 
 
 def _active_terms(equation):
@@ -360,6 +379,8 @@ def _reorient_duplicate(A, kA, B, kB, keys, from_b):
         return None
 
     _loop_stats.record('PerVariable.reorientation.exact_duplicate', 1, 1)
+    observe_scan = reorientation_scan_observer.get()
+    scan_id = None if observe_scan is None else observe_scan('exact_duplicate', None, None, None, None, None)
     config = active_config()
     params = resolve_plain_params(config)
     term_cap = plain_kept_terms_cap(config.search_space.equation_terms_max_number)
@@ -378,7 +399,7 @@ def _reorient_duplicate(A, kA, B, kB, keys, from_b):
         outgoing_target = _term_signature(outgoing.target)
         for source_slot in sources:
             source = donor.vals[source_slot]
-            if (source_slot == slot or not _fitted(source) or source.pool is not outgoing.pool
+            if (source_slot == slot or not _fitted(source)
                     or source.metaparameters['max_factors_in_term']['value'] != factor_setting):
                 continue
             terms = _active_terms(source)
@@ -386,21 +407,36 @@ def _reorient_duplicate(A, kA, B, kB, keys, from_b):
             # considers a new intercept only if those features leave room.
             if not 1 <= len(terms) - 1 <= term_cap:
                 continue
+            compatible_support = _support_in_pool(terms, outgoing.pool)
+            distinct_pool_wrappers = source.pool is not outgoing.pool
+            if observe_scan is not None:
+                observe_scan('compatible_support' if compatible_support else 'incompatible_support',
+                             scan_id, source_slot, slot, distinct_pool_wrappers, None)
+            if not compatible_support:
+                continue
             conflicts_with_other_target = any(term.factors_labels in taken for term in terms)
             signatures = tuple(map(_term_signature, terms))
             same_support = unchanged == set(signatures)
             for idx, target in enumerate(terms):
                 if not is_target_term(target, slot, params['plain_target'], axes):
                     continue
+                if observe_scan is not None:
+                    observe_scan('legal_target', scan_id, source_slot, slot, distinct_pool_wrappers, signatures[idx])
                 if not found_legal_target:
                     _loop_stats.record('PerVariable.reorientation.legal_target', 1, 1)
                     found_legal_target = True
                 # These counters describe only candidates scanned before the first offer.
                 if conflicts_with_other_target or target.factors_labels in occupied:
                     _loop_stats.record('PerVariable.reorientation.target_conflict', 1, 1)
+                    if observe_scan is not None:
+                        observe_scan('target_conflict', scan_id, source_slot, slot,
+                                     distinct_pool_wrappers, signatures[idx])
                     continue
                 if any(_related_to_target(term, target) for j, term in enumerate(terms) if j != idx):
                     _loop_stats.record('PerVariable.reorientation.target_related_rhs', 1, 1)
+                    if observe_scan is not None:
+                        observe_scan('target_related_rhs', scan_id, source_slot, slot,
+                                     distinct_pool_wrappers, signatures[idx])
                     continue
                 if same_support and signatures[idx] == outgoing_target:
                     continue
@@ -409,6 +445,8 @@ def _reorient_duplicate(A, kA, B, kB, keys, from_b):
                 child = deepcopy(receiver)
                 equation = child.vals[slot]
                 equation.structure = deepcopy(terms)
+                for term in equation.structure:
+                    term.pool = equation.pool
                 equation.reset_state(True)
                 equation._plain_genes = target_gene(equation.structure[idx])
                 child.reset_moeadd_state()
@@ -417,8 +455,11 @@ def _reorient_duplicate(A, kA, B, kB, keys, from_b):
                     child._cross_slot_reorientation = dict(
                         source_slot=source_slot, destination_slot=slot, source_system=_fitted_identity(donor),
                         recipient_system=_fitted_identity(receiver), target=signatures[idx],
-                        rhs=signatures[:idx] + signatures[idx + 1:])
+                        rhs=signatures[:idx] + signatures[idx + 1:], scan_id=scan_id,
+                        distinct_pool_wrappers=distinct_pool_wrappers)
                 _loop_stats.record('PerVariable.reorientation.offered', 1, 1)
+                if observe_scan is not None:
+                    observe_scan('offered', scan_id, source_slot, slot, distinct_pool_wrappers, signatures[idx])
                 return child
     return None
 

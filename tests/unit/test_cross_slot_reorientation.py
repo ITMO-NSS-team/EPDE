@@ -5,11 +5,13 @@ import warnings
 import numpy as np
 import pytest
 
-from epde import EpdeSearch
+from epde import CacheStoredTokens, EpdeSearch
 from epde.interface.equation_translator import translate_equation
 from epde.interface.search_config import active_config, set_active_config
+from epde.interface.token_family import TFPool
 from epde.operators.common import plain_fit
 from epde.optimizers.nsga import per_variable
+from epde.structure.main_structures import SoEq, Term
 
 
 @pytest.fixture
@@ -61,6 +63,29 @@ def _assemble(a, b, duplicate=True):
     return per_variable.assemble(a, 'u', b, 'v', ['u', 'v'], frozenset(), duplicate)
 
 
+def _native_parents(search):
+    """Create native founder pools, then pin reproducible fitted supports."""
+    metaparameters = search.optimizer.pareto_levels.population[0].metaparameters
+    founders = []
+    for template in _parents(search):
+        founder = SoEq(search.pool, deepcopy(metaparameters))
+        founder.use_default_multiobjective_function()
+        founder.create()
+        for key in founder.vals.equation_keys:
+            equation, fitted = founder.vals[key], template.vals[key]
+            equation.structure = deepcopy(fitted.structure)
+            for term in equation.structure:
+                term.pool = equation.pool
+            equation.reset_state(True)
+            equation.target_idx = fitted.target_idx
+            equation._plain_genes = plain_fit.target_gene(equation.target)
+            equation.weights_internal = fitted.weights_internal.copy()
+            equation.weights_final = fitted.weights_final.copy()
+            fitted.copy_properties_to(equation)
+        founders.append(founder)
+    return founders
+
+
 @pytest.mark.parametrize('budget, source_u, source_intercept, rhs_count', [
     (3, 0.25, 0.0, 2),  # two RHS terms fill the budget without an intercept
     (2, 0.0, 0.0, 1),   # one RHS term fills the smallest legitimate budget
@@ -85,16 +110,34 @@ def test_reorientation_does_not_offer_intercept_only_support(prepared):
 
 
 def test_reorientation_uses_native_first_fit_and_preserves_other_slot(prepared):
-    a, b = _parents(prepared)
+    a, b = _native_parents(prepared)
+    assert a.vals['v'].pool is not b.vals['u'].pool
+    assert all(left is right for left, right in zip(a.vals['v'].pool.families, b.vals['u'].pool.families, strict=True))
     original = a.text_form, b.text_form
     state = np.random.get_state()
-    child = _assemble(a, b)
+    scans = []
+
+    def observe_scan(*event):
+        scans.append(event)
+        return 17
+
+    probe = per_variable.reorientation_scan_observer.set(observe_scan)
+    try:
+        child = _assemble(a, b)
+    finally:
+        per_variable.reorientation_scan_observer.reset(probe)
     after = np.random.get_state()
     np.testing.assert_equal(state, after)
     assert per_variable.skip_first_mutation(deepcopy(child))
     edit = child._cross_slot_reorientation
     assert edit['source_slot'] == 'v' and edit['destination_slot'] == 'u'
+    assert edit['scan_id'] == 17 and edit['distinct_pool_wrappers']
+    assert scans[0] == ('exact_duplicate', None, None, None, None, None)
+    assert ('compatible_support', 17, 'v', 'u', True, None) in scans
+    assert scans[-1] == ('offered', 17, 'v', 'u', True, edit['target'])
     assert len(edit['rhs']) == 1
+    assert all(term.pool is b.vals['u'].pool for term in child.vals['u'].structure)
+    assert all(term.pool is a.vals['v'].pool for term in a.vals['v'].structure)
     assert per_variable._same_fitted_equation(child.vals['v'], b.vals['v'])
     assert not plain_fit._fitted(child.vals['u'])
 
@@ -123,6 +166,30 @@ def test_reorientation_uses_native_first_fit_and_preserves_other_slot(prepared):
     assert any(system is fitted for system in levels.population)
     assert (a.text_form, b.text_form) == original
     assert per_variable.reorientation_origin.get() is None
+
+
+@pytest.mark.parametrize('receiver_family', ['absent', 'different', 'ambiguous'])
+def test_reorientation_rejects_unbound_or_incompatible_donor_family(prepared, receiver_family):
+    a, b = _native_parents(prepared)
+    source, receiver = a.vals['v'], b.vals['u']
+    donor_tokens = CacheStoredTokens('stored', ['c'], params_ranges={'power': (1, 1)}).token_family
+    other_tokens = CacheStoredTokens('stored', ['c'], params_ranges={'power': (1, 2)}).token_family
+    source.pool = TFPool([*source.pool.families, donor_tokens])
+    _, factor = source.pool.create(label='c', power=1.)
+    source.structure[1] = Term(source.pool, passed_term=[factor], collapse_powers=False)
+    source._weights_internal[1] = source._weights_final[1] = 0.25
+    source._invalidate_label_cache()
+    extra = {'absent': [], 'different': [other_tokens], 'ambiguous': [donor_tokens, other_tokens]}[receiver_family]
+    receiver.pool = TFPool([*receiver.pool.families, *extra])
+    events = []
+    token = per_variable.reorientation_scan_observer.set(lambda *event: events.append(event) or 1)
+    try:
+        child = _assemble(a, b)
+    finally:
+        per_variable.reorientation_scan_observer.reset(token)
+    assert ('incompatible_support', 1, 'v', 'u', True, None) in events
+    assert not hasattr(child, '_cross_slot_reorientation')
+    assert not per_variable.skip_first_mutation(child)
 
 
 def test_structure_only_twin_and_explicit_opt_out_follow_native_path(prepared):
