@@ -287,22 +287,99 @@ def test_per_record_front_matches_all_fitted_siblings_before_population_selectio
     samples, derivatives = _decay_records(0.4)
     derivatives[1] *= 1.35
     evaluated = set()
+    restored = []
+    restore = plain_fit._CachedVersion.restore
+
+    def observe_restore(entry, *args):
+        variant = restore(entry, *args)
+        assert entry.record_instability is not None
+        assert variant._record_instability == entry.record_instability
+        restored.append(entry)
+        return variant
+
     hand_over = plain_fit._hand_over
     def observe(system, siblings):
         for candidate in (system, *siblings):
             vec = candidate.obj_fun
             if np.isfinite(vec).all() and (vec < LOSS_NAN_VAL).all():
+                equation = candidate.vals['u']
+                assert len(equation._record_instability) == len(samples)
+                assert np.mean(equation._record_instability) == pytest.approx(vec[-1])
                 evaluated.add((_fitted_identity(candidate), tuple(vec)))
         return hand_over(system, siblings)
     monkeypatch.setattr(plain_fit, '_hand_over', observe)
+    monkeypatch.setattr(plain_fit._CachedVersion, 'restore', observe_restore)
     with _joint_adapter(samples, multisample_discrepancy='per_record') as search:
         np.random.seed(11)
         search.fit(derivs=derivatives, max_deriv_order=(1,))
-        assert evaluated
+        assert evaluated and restored
         def dominates(a, b):
             return all(x <= y for x, y in zip(a, b)) and any(x < y for x, y in zip(a, b))
         expected = {(law, v) for law, v in evaluated if not any(dominates(other, v) for _, other in evaluated)}
-        assert {(_fitted_identity(s), tuple(s.obj_fun)) for s in search.optimizer.reported_front()} == expected
+        archive = search.optimizer.reported_front()
+        assert {(_fitted_identity(s), tuple(s.obj_fun)) for s in archive} == expected
+        assert all(len(s.vals['u']._record_instability) == len(samples) for s in archive)
+
+
+def test_per_record_dyad_preserves_sorted_values_and_refills_a_scalar_memo():
+    from types import SimpleNamespace
+    from conftest import using_config
+    from epde.operators.common.objectives import FitContext, Instability
+    from epde.operators.common.survival import dyad_scores
+
+    rows = np.linspace(0, 1, 96)
+    features = {8: (1 + rows)[:, None], 2: (2 + rows)[:, None]}
+    targets = {8: features[8][:, 0] * (1 + rows), 2: 4 * features[2][:, 0]}
+    weights = {key: np.ones(len(rows)) for key in features}
+    shapes = {key: [len(rows)] for key in features}
+    ctx = FitContext(weights, shapes, 0.5)
+    eq = SimpleNamespace(weights_internal=np.array([1., 0.]), evaluate=lambda: (targets, features))
+    estimator = Instability()
+    with _joint_adapter(multisample_discrepancy='per_record'):
+        expected = tuple(float(dyad_scores(features[k], targets[k], weights[k], shapes[k],
+                                          fit_intercept=False).sum()) for k in sorted(targets))
+        assert expected[1] > expected[0] + 0.01
+        assert estimator.compute(eq, ctx) == np.mean(expected)
+        assert eq._record_instability == expected
+
+        with using_config(multisample_discrepancy='mean'):
+            assert estimator.compute(eq, ctx) == np.mean(expected)
+            assert eq._record_instability is None
+        assert estimator.compute(eq, ctx) == np.mean(expected)
+        assert eq._record_instability == expected
+
+        def unexpected_evaluation():
+            pytest.fail('memoized dyad score evaluated the equation again')
+
+        eq.evaluate = unexpected_evaluation
+        assert estimator.compute(eq, ctx) == np.mean(expected)
+        assert eq._record_instability == expected
+
+
+def test_dyad_diagnostics_round_trip_and_old_equation_saves_load():
+    from copy import deepcopy
+    from epde.loader import attrs_from_dict, get_typespec_attrs, LoaderAssistant, obj_to_pickle
+    from epde.structure.main_structures import Equation
+
+    records, derivatives = _decay_records(0.4)
+    with _joint_adapter(records, multisample_discrepancy='per_record') as search:
+        np.random.seed(11)
+        search.fit(derivs=derivatives, max_deriv_order=(1,))
+        fitted = search.optimizer.reported_front()[0].vals['u']
+        values = fitted._record_instability
+        assert len(values) == len(records)
+        copied = deepcopy(fitted)
+        assert copied._record_instability == values
+        copied.reset_for_structure_change()
+        assert copied._record_instability is None
+
+        saved = obj_to_pickle(fitted, *get_typespec_attrs(fitted))
+        for expected in (values, None):
+            recovered = Equation.__new__(Equation)
+            attrs_from_dict(recovered, saved, LoaderAssistant.system_preset(fitted.pool))
+            assert recovered._record_instability == expected
+            assert recovered.coefficients_stability == fitted.coefficients_stability
+            saved.pop('_record_instability', None)
 
 
 def test_per_record_constant_uses_the_same_intercept_even_on_short_recordings():

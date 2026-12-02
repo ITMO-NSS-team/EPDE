@@ -513,6 +513,7 @@ _EQ_STATE_GROUPS = (
         ('fitness_calculated', False),
         ('_fitness_value', None),
         ('_record_wape', None),
+        ('_record_instability', None),
         ('stability_calculated', False),
         ('_coefficients_stability', None),
         ('complexity_calculated', False),
@@ -546,7 +547,8 @@ class Equation(ComplexStructure):
                  '_target_term', 'right_part_selected', '_weights_final', 'weights_final_evald',
                  '_weights_internal', 'weights_internal_evald', 'fitness_calculated', 'stability_calculated', 'aic_calculated',
                  'complexity_calculated',
-                 '_fitness_value', '_record_wape', '_coefficients_stability', '_aic', '_complexity_value', 'metaparameters', 'main_var_to_explain',
+                 '_fitness_value', '_record_wape', '_record_instability', '_coefficients_stability',
+                 '_aic', '_complexity_value', 'metaparameters', 'main_var_to_explain',
                  '_eval_cache', '_cached_sw_weights', '_cached_vc_score',
                  '_cached_alt_instability',
                  '_terms_labels_cache', '_terms_labels_without_power_cache',
@@ -1251,6 +1253,7 @@ class Equation(ComplexStructure):
         new_equation.right_part_selected = self.right_part_selected
         new_equation.fitness_calculated = self.fitness_calculated
         new_equation._record_wape = getattr(self, '_record_wape', None)
+        new_equation._record_instability = getattr(self, '_record_instability', None)
         new_equation.stability_calculated = self.stability_calculated
         new_equation.complexity_calculated = getattr(self, 'complexity_calculated', False)
         new_equation.aic_calculated = self.aic_calculated

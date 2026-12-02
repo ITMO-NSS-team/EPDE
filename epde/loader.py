@@ -161,6 +161,9 @@ def attrs_from_dict(obj, attributes, except_attrs: dict = {}):
     except_dict = except_attrs[parse_obj_type(obj)]
     if 'obj_type' not in except_dict.keys():
         except_dict['obj_type'] = None
+    if isinstance(obj, Equation):
+        # Older saved equations contain the aggregate instability alone.
+        except_dict.setdefault('_record_instability', None)
     manual_reconstr = get_typespec_attrs(obj)[1]
     
     try:

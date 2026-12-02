@@ -441,6 +441,7 @@ class _CachedVersion:
     weights: tuple
     scores: tuple
     record_wape: tuple = None
+    record_instability: tuple = None
 
     def restore(self, equation, coeff_calc, coeff_args, host):
         variant = equation.clone_shell()
@@ -450,6 +451,7 @@ class _CachedVersion:
         variant.weights_internal_evald = True
         coeff_calc.apply(variant, coeff_args)
         variant._record_wape = self.record_wape
+        variant._record_instability = self.record_instability
         for filler, value in zip(host.objectives, self.scores):
             setattr(variant, filler.value_attr, value)
             setattr(variant, filler.flag_attr, True)
@@ -478,7 +480,8 @@ def _linear_versions(equation, cap, coeff_calc, coeff_args, host, host_args, int
         kept = tuple(positions[_term_key(term)] for term in version.structure)
         scores = tuple(getattr(version, f.value_attr) for f in host.objectives)
         entries.append(_CachedVersion(kept, version.target_idx, tuple(version.weights_internal), scores,
-                                      getattr(version, '_record_wape', None)))
+                                      getattr(version, '_record_wape', None),
+                                      getattr(version, '_record_instability', None)))
     cache[key] = tuple(entries)
     if len(cache) > _FIT_CACHE_SIZE:
         cache.popitem(last=False)

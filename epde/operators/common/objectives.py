@@ -629,16 +629,22 @@ class Instability(EquationObjective):
 
     Reduction: sum within a trajectory (``cv`` then divides by the grid
     dimensionality), mean across trajectories, with the cap
-    (``np.finfo(float).max``) absorbing at both levels. Fails loudly: any
-    exception propagates -- a silent fallback value would corrupt the Pareto
-    front invisibly.
+    (``np.finfo(float).max``) absorbing at both levels. With per-record WAPE,
+    dyad also stores the individual trajectory totals in the same sorted
+    recording order. The objective still returns the aggregate instability.
+    Fails loudly: any exception propagates -- a silent fallback value would
+    corrupt the Pareto front invisibly.
     """
     name = 'instability'
     value_attr = 'coefficients_stability'
     flag_attr = 'stability_calculated'
 
     def compute(self, equation, ctx: FitContext) -> float:
-        metric = active_config().objectives.instability_metric
+        objectives = active_config().objectives
+        metric = objectives.instability_metric
+        record_dyad = metric == 'dyad' and objectives.multisample_discrepancy == 'per_record'
+        if not record_dyad and getattr(equation, '_record_instability', None) is not None:
+            equation._record_instability = None
         if metric == 'vcoef':
             cached = getattr(equation, '_cached_vc_score', None)
             if cached is not None:
@@ -662,12 +668,15 @@ class Instability(EquationObjective):
             # otherwise pass the key comparison.
             cached = getattr(equation, '_cached_alt_instability', None)
             if (cached is not None and len(cached) == 3
-                    and cached[:2] == (metric, fit_intercept)):
+                    and cached[:2] == (metric, fit_intercept)
+                    and (not record_dyad or getattr(equation, '_record_instability', None) is not None)):
                 return float(cached[2])
         data_shape = ctx.data_shape
         targets, features = equation.evaluate()
 
         if features is None:
+            if record_dyad:
+                equation._record_instability = (1.0,) * len(targets)
             return 1.0
         if metric == 'vcoef':
             # Forward the TRAJECTORY KEY. ``VaryingCoefSetup`` resolves its
@@ -712,7 +721,12 @@ class Instability(EquationObjective):
                 return estimator(X, tgt, g_vals, shape, fit_intercept=False)
 
             scores = dictApplyUFunc(_scores, features, targets, ctx.g_fun_vals, data_shape)
-            value = _mean_of_sums(scores)
+            if record_dyad:
+                totals = {k: _trajectory_total(s) for k, s in scores.items()}
+                equation._record_instability = tuple(totals[k] for k in sorted(targets))
+                value = _mean_over_trajectories(list(totals.values()))
+            else:
+                value = _mean_of_sums(scores)
             equation._cached_alt_instability = (metric, fit_intercept, value)
             return value
         # metric == 'cv': the axis-aligned sliding-window CV, per trajectory.
