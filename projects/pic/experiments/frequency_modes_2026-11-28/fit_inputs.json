@@ -1,0 +1,162 @@
+{
+  "duffing": {
+    "0": {
+      "seed": 923701,
+      "train_hashes": {
+        "u": "6809031247d3c21004e1c1e1210f729019ae94e7760ef8044574ba29af4b8454"
+      },
+      "plan": {
+        "q": [
+          8
+        ],
+        "ms": [
+          128
+        ],
+        "ss": [
+          8
+        ],
+        "cut": [
+          0
+        ],
+        "shape": [
+          94
+        ]
+      },
+      "archive_sha256": "126652745ea75a25b519008e71d5ca8d9c124aa96ed94ffc284c8f2f51211661"
+    },
+    "5": {
+      "seed": 923701,
+      "train_hashes": {
+        "u": "ed7ae4f6cd4ab4fdcdc1314ca70b1cad0f64c31a26867a489727f4595202ed49"
+      },
+      "plan": {
+        "q": [
+          2
+        ],
+        "ms": [
+          64
+        ],
+        "ss": [
+          8
+        ],
+        "cut": [
+          0
+        ],
+        "shape": [
+          110
+        ]
+      },
+      "archive_sha256": "05407d905d75ea5efbc051302c2e736b3596b5409e4f3dceb4f310db8ca454ff"
+    }
+  },
+  "ode": {
+    "0": {
+      "seed": 923701,
+      "train_hashes": {
+        "u": "e186845d35f8f7170f059c984730e539cf525311871939703c0d857582c41aaa"
+      },
+      "plan": {
+        "q": [
+          5
+        ],
+        "ms": [
+          8
+        ],
+        "ss": [
+          4
+        ],
+        "cut": [
+          0
+        ],
+        "shape": [
+          76
+        ]
+      },
+      "archive_sha256": "596dd19b8f290710c67fb9643e6cccdf1e8edb54c26fc783edf6101d2a9f8b61"
+    },
+    "5": {
+      "seed": 923701,
+      "train_hashes": {
+        "u": "cfba1f997e942ec2c5156d33a29c7eea7431002dccc7325a393a7e31d52206e3"
+      },
+      "plan": {
+        "q": [
+          2
+        ],
+        "ms": [
+          32
+        ],
+        "ss": [
+          4
+        ],
+        "cut": [
+          0
+        ],
+        "shape": [
+          64
+        ]
+      },
+      "archive_sha256": "08d360bc793706c2005eb92aa63ee2efcb56c722fe5f279f4ae0f4e8ebd34021"
+    }
+  },
+  "kdv_cossin": {
+    "0": {
+      "seed": 923701,
+      "train_hashes": {
+        "u": "3114f1f2c8286b8fe3ac6a2df4fbeaecae8c514f7d9cf321a397b21e19e6ba78"
+      },
+      "plan": {
+        "q": [
+          3,
+          5
+        ],
+        "ms": [
+          16,
+          16
+        ],
+        "ss": [
+          4,
+          4
+        ],
+        "cut": [
+          0,
+          0
+        ],
+        "shape": [
+          13,
+          13
+        ]
+      },
+      "archive_sha256": "4ffc825d17408f25b6d08d1867e67850351fdeeedd4d9864bee0263c01af7e4e"
+    },
+    "5": {
+      "seed": 923701,
+      "train_hashes": {
+        "u": "88abcbf1f36cc95a7536ce3a2738db799df51ef70bb283a7f059e773016a5584"
+      },
+      "plan": {
+        "q": [
+          2,
+          4
+        ],
+        "ms": [
+          16,
+          16
+        ],
+        "ss": [
+          4,
+          4
+        ],
+        "cut": [
+          0,
+          0
+        ],
+        "shape": [
+          13,
+          13
+        ]
+      },
+      "archive_sha256": "613d6af5f8179063575fe1b4a4c096946b3e6cafbf76b6ba3421246bad4ec66d"
+    }
+  }
+}
