@@ -9,4 +9,4 @@ Frequency precision conditional on the supplied law, presence in a proposal list
 
 After the first run, add main-thread CPU cycles to the repeat measurements. The hard host limit introduced scheduling delays much longer than a single fit. Retain both elapsed time and cycles for each paired repetition.
 
-To repeat the timing study on Windows, run `python projects/pic/experiments/frequency_modes_2026-11-28/compare.py` from the checkout. The driver rebuilds the six observations, verifies their field hashes and uses the recorded quadrature windows. Each input record identifies the original search archive by SHA-256. [Window plans and observation hashes](fit_inputs.json)
+To repeat the timing study on Windows, run `python projects/pic/experiments/frequency_modes_2026-11-28/compare.py --output-dir frequency-replay` from the checkout. The driver rebuilds the six observations, verifies their field hashes and uses the recorded quadrature windows. Each input record identifies the original search archive by SHA-256. [Window plans and observation hashes](fit_inputs.json)

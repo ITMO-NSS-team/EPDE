@@ -1,4 +1,5 @@
 """Compare full frequency fits and test a training-only fixed-grid proposal."""
+import argparse
 import contextlib
 import csv
 import ctypes
@@ -102,14 +103,14 @@ def compare_fits(problem, axes, target, features, noise, engines):
                            frequencies=json.dumps(result), solves=rows.frequency_solves)
 
 
-def save(rows, filename):
-    with (ROOT / filename).open('w', newline='', encoding='utf-8') as stream:
+def save(rows, path):
+    with path.open('w', newline='', encoding='utf-8') as stream:
         writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
 
 
-def main():
+def main(output_dir=ROOT):
     engines = {'old': baseline(), 'new': frequency_fit}
     fits, fixed = [], []
     for name in ('duffing', 'ode', 'kdv_cossin'):
@@ -125,9 +126,12 @@ def main():
             with open(os.devnull, 'w') as quiet, contextlib.redirect_stdout(quiet):
                 fits.extend(compare_fits(problem, axes, target, features, noise, engines))
             print(name, noise, 'paired fits verified', flush=True)
-    save(fits, 'fits.csv')
-    save(fixed, 'proposals.csv')
+    output_dir.mkdir(parents=True, exist_ok=True)
+    save(fits, output_dir / 'fits.csv')
+    save(fixed, output_dir / 'proposals.csv')
 
 
 if __name__ == '__main__':
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--output-dir', type=Path, default=ROOT)
+    main(parser.parse_args().output_dir)

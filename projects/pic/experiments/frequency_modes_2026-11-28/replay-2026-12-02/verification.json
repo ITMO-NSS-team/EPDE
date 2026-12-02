@@ -1,0 +1,38 @@
+{
+  "comparisons": {
+    "frequency_and_solve_rows_reproduced_exactly": 72,
+    "fixed_proposal_rows_grid_hit_and_error_reproduced_exactly": 104
+  },
+  "archived_cycles": {
+    "pairs": 36,
+    "fewer_cycles": 36,
+    "median_percent_fewer_cycles": 16.3731,
+    "by_system_and_noise": {
+      "duffing noise0": 13.4174,
+      "duffing noise5": 12.5715,
+      "ode noise0": 14.1306,
+      "ode noise5": 15.249,
+      "kdv_cossin noise0": 25.8545,
+      "kdv_cossin noise5": 25.0393
+    }
+  },
+  "replay_cycles": {
+    "pairs": 36,
+    "fewer_cycles": 36,
+    "median_percent_fewer_cycles": 15.8019,
+    "by_system_and_noise": {
+      "duffing noise0": 12.0268,
+      "duffing noise5": 12.958,
+      "ode noise0": 15.5706,
+      "ode noise5": 15.5535,
+      "kdv_cossin noise0": 22.6383,
+      "kdv_cossin noise5": 26.5863
+    }
+  },
+  "files_sha256": {
+    "original/fits.csv": "71ee77d8657c6157b64af498c4ddcb3057f59be6b3d793e2012da6e0e807f512",
+    "original/proposals.csv": "45e81804bbdefdcbdf8245dbf3bfdf301bb67af58126d3f38abf7e8f01f6d237",
+    "replay/fits.csv": "3f7becd6b5a050843e672574f2c5bcdfe2bc7e147b4d32464d998ad2e99ac36d",
+    "replay/proposals.csv": "45e81804bbdefdcbdf8245dbf3bfdf301bb67af58126d3f38abf7e8f01f6d237"
+  }
+}
