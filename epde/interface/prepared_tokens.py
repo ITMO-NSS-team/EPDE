@@ -682,6 +682,14 @@ class CacheStoredTokens(CustomTokens):
     (masked by that trajectory's domain) when ``create_pool`` runs -- which is
     the first moment a domain is known. With the single trajectory these
     families are normally used with, that is the old behaviour exactly.
+
+    The optional ``jet_symbols`` mapping describes stored labels for the coupled
+    redundancy check. A field uses ('field', variable, derivative_axes), with
+    an empty axis tuple for the field itself. Coordinates use ('coordinate', axis)
+    or ('reciprocal', axis). Harmonics use ('sin', axis, frequency) or
+    ('cos', axis, frequency). Axis indices follow the observation grid.
+    For reciprocals the stored value must be zero where abs(x) <= 1e-12.
+    Numerical fitting continues to read the supplied tensors.
     """
 
     def __init__(self, token_type: str, token_labels: list,
@@ -689,7 +697,7 @@ class CacheStoredTokens(CustomTokens):
                  params_ranges: dict = None, params_equality_ranges: Union[None, dict] = None,
                  dimensionality: int = 1,
                  unique_specific_token=True, unique_token_type=True, meaningful=False,non_default_power = True,
-                 available_at_origin=False):
+                 available_at_origin=False, jet_symbols=None):
         try:
             assert global_var.samples_manager is not None, 'Unintended logic: sample manager was initialized as None.'
         except AttributeError:
@@ -708,6 +716,11 @@ class CacheStoredTokens(CustomTokens):
                          params_ranges=params_ranges, params_equality_ranges=params_equality_ranges,
                          dimensionality=dimensionality, unique_specific_token=unique_specific_token,
                          unique_token_type=unique_token_type, meaningful=meaningful, non_default_power = non_default_power)
+
+        if jet_symbols is not None:
+            from epde.operators.common.system_redundancy import validated_jet_symbols
+            self._token_family.status['jet_symbols'] = validated_jet_symbols(token_labels, jet_symbols,
+                                                                            dimensionality + 1)
 
     def upload(self, trajectory: Dict[str, np.ndarray], cache, traj_id: int = 0, *args, **kwargs) -> None:
         """``self`` was missing, so every call through ``Trajectory`` raised

@@ -258,3 +258,40 @@ class TestTheHooks:
         monkeypatch.setattr(redundancy, 'redundant_equations', lambda equations: [0])
         system = _run(_fresh(uv_pool))
         assert all(system.vals[var].fitness_value >= LOSS_NAN_VAL for var in ('u', 'v'))
+
+
+def test_cached_reciprocal_derivative_and_independent_pair(lv_pool):
+    from epde import CacheStoredTokens
+    from epde.interface.token_family import TFPool
+    stored = CacheStoredTokens('inverse_time', ['inv'], dimensionality=0,
+                               params_ranges={'power': (1, 2)}, jet_symbols={'inv': ('reciprocal', 0)})
+    pool = TFPool(lv_pool.families + [stored.token_family])
+    inv, square = 'inv{power: 1.0}', 'inv{power: 2.0}'
+    law = (f'1.0 * {inv} * {U} + 0.0 = {V}', [1.0, 0.0])
+    def differentiated(sign):
+        return (f'1.0 * {inv} * {DU} + {sign} * {square} * {U} + 0.0 = {DV}', [1.0, sign, 0.0])
+    assert redundant_equations(_equations(pool, *law, *differentiated(-1.0)), [(1.0, 5.0)]) == [1]
+    assert redundant_equations(_equations(pool, *law, *differentiated(1.0)), [(1.0, 5.0)]) == []
+
+
+def test_stored_symbols_share_the_native_field_and_coordinate_jet():
+    from types import SimpleNamespace
+    spec = {'mixed': ('field', 'v', (1, 0)), 'harmonic': ('sin', 1, 2),
+            'cosine': ('cos', 1, 2), 'x': ('coordinate', 1)}
+    symbols = redundancy.validated_jet_symbols(list(spec), spec, 2)
+    jet = redundancy._Jet(16, [(0., 2.), (1., 3.)], np.random.default_rng(42))
+    def evaluate(label):
+        return redundancy._factor(SimpleNamespace(label=label, params_description={},
+                                  status={'jet_symbols': symbols}), jet, 2)
+    value, grad = evaluate('mixed')
+    np.testing.assert_array_equal(value, jet.field('v', (1, 1)))
+    np.testing.assert_array_equal(grad[1], jet.field('v', (1, 2)))
+    x, dx = evaluate('x')
+    sine, ds = evaluate('harmonic')
+    cosine, dc = evaluate('cosine')
+    np.testing.assert_allclose(sine, np.sin(2*x))
+    np.testing.assert_allclose(ds[1], 2*cosine)
+    np.testing.assert_allclose(dc[1], -2*sine)
+    np.testing.assert_array_equal(dx[0], np.zeros_like(x))
+    with pytest.raises(ValueError, match='axis'):
+        redundancy.validated_jet_symbols(['x'], {'x': ('coordinate', 2)}, 2)

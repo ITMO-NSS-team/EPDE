@@ -14,8 +14,8 @@ data, is not taken for 1. Columns are unit-normalised. The fitted coefficients a
 combination" is a relative residual below ``search_config.REDUNDANCY_RTOL``: a restated relation leaves the
 coefficients' error (about 1e-3 on the lv fronts), an independent law leaves one of order 1.
 
-Fields, their derivatives, grid tokens and sin / cos are differentiated here; a system holding any other
-kind of token is left as it is, and the test is then off: that, and data with no registered axis ranges,
+Fields, their derivatives, grids, harmonics and stored factors with a declared jet symbol are
+differentiated here. An active factor of unknown meaning leaves the test off: that, and data with no registered axis ranges,
 are warned of once per fit (:func:`reset` re-arms the warning).
 """
 import warnings
@@ -79,32 +79,69 @@ class _Jet(object):
         return self._values[key]
 
 
+def validated_jet_symbols(labels, symbols, ndim):
+    """Validate explicit declarations before a stored family enters the pool."""
+    if not isinstance(symbols, dict) or not set(symbols).issubset(labels):
+        raise ValueError('jet_symbols must map declared token labels to symbols')
+
+    def axis(value):
+        if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or not 0 <= value < ndim:
+            raise ValueError(f'Invalid jet axis {value!r} for {ndim} dimensions')
+        return int(value)
+
+    result = {}
+    for label, symbol in symbols.items():
+        if not isinstance(symbol, (list, tuple)) or not symbol:
+            raise ValueError(f'Invalid jet symbol for {label}: {symbol!r}')
+        kind = symbol[0]
+        if kind == 'field' and len(symbol) == 3 and isinstance(symbol[1], str) and symbol[1]:
+            if not isinstance(symbol[2], (list, tuple)):
+                raise ValueError('Field derivative axes must be a sequence')
+            result[label] = (kind, symbol[1], tuple(axis(a) for a in symbol[2]))
+        elif kind in ('coordinate', 'reciprocal') and len(symbol) == 2:
+            result[label] = (kind, axis(symbol[1]))
+        elif kind in ('sin', 'cos') and len(symbol) == 3 and np.isfinite(float(symbol[2])):
+            result[label] = (kind, axis(symbol[1]), float(symbol[2]))
+        else:
+            raise ValueError(f'Invalid jet symbol for {label}: {symbol!r}')
+    return result
+
+
 def _factor(factor, jet: _Jet, ndim: int):
     """``(value, [d value / d x_a for every axis a])`` of ``factor`` on the jet, or None for a kind of
     token this test does not differentiate."""
     power = _param(factor, 'power', 1.0)
     zero = np.zeros(jet.n)
-    if factor.deriv_code is not None:
-        orders = [0] * ndim
-        for axis in factor.deriv_code:
-            if axis is not None:
-                orders[axis] += 1
-        variable = factor.variable
-        base = jet.field(variable, tuple(orders))
+    symbol = getattr(factor, 'status', {}).get('jet_symbols', {}).get(getattr(factor, 'label', None))
+    if symbol is None:
+        if factor.deriv_code is not None:
+            symbol = ('field', factor.variable, tuple(a for a in factor.deriv_code if a is not None))
+        elif factor.ftype == 'grids':
+            symbol = ('coordinate', int(_param(factor, 'dim', 0)))
+        elif factor.ftype == 'trigonometric' and factor.label in ('sin', 'cos'):
+            symbol = (factor.label, int(_param(factor, 'dim', 0)), _param(factor, 'freq', 1.0))
+        else:
+            return None
+    if symbol[0] == 'field':
+        variable, axes = symbol[1:]
+        orders = tuple(axes.count(a) for a in range(ndim))
+        base = jet.field(variable, orders)
         grads = [jet.field(variable, tuple(order + (k == a) for k, order in enumerate(orders)))
                  for a in range(ndim)]
-    elif factor.ftype == 'grids':
-        axis = int(_param(factor, 'dim', 0))
-        base = jet.coordinate(axis)
-        grads = [np.ones(jet.n) if a == axis else zero for a in range(ndim)]
-    elif factor.ftype == 'trigonometric' and factor.label in ('sin', 'cos'):
-        axis, freq = int(_param(factor, 'dim', 0)), _param(factor, 'freq', 1.0)
-        arg = freq * jet.coordinate(axis)
-        base, slope = (np.sin(arg), freq * np.cos(arg)) if factor.label == 'sin' else \
-            (np.cos(arg), -freq * np.sin(arg))
-        grads = [slope if a == axis else zero for a in range(ndim)]
     else:
-        return None
+        kind, axis = symbol[:2]
+        x = jet.coordinate(axis)
+        if kind == 'coordinate':
+            base, slope = x, np.ones(jet.n)
+        elif kind == 'reciprocal':
+            base = np.divide(1.0, x, out=np.zeros_like(x), where=np.abs(x) > 1e-12)
+            slope = -base ** 2
+        else:
+            freq = symbol[2]
+            arg = freq * x
+            base, slope = (np.sin(arg), freq * np.cos(arg)) if kind == 'sin' else (
+                np.cos(arg), -freq * np.sin(arg))
+        grads = [slope if a == axis else zero for a in range(ndim)]
     value = base ** power
     return value, [power * base ** (power - 1) * grad for grad in grads]
 
