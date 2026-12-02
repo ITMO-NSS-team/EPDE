@@ -382,7 +382,9 @@ def _reorient_duplicate(A, kA, B, kB, keys, from_b):
                     or source.metaparameters['max_factors_in_term']['value'] != factor_setting):
                 continue
             terms = _active_terms(source)
-            if not 2 <= len(terms) <= term_cap:
+            # Any chosen target leaves one fewer feature. The native fitter
+            # considers a new intercept only if those features leave room.
+            if not 1 <= len(terms) - 1 <= term_cap:
                 continue
             conflicts_with_other_target = any(term.factors_labels in taken for term in terms)
             signatures = tuple(map(_term_signature, terms))

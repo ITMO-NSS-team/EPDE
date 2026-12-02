@@ -37,14 +37,15 @@ def prepared():
         per_variable.observe_reorientation.reset(observation)
 
 
-def _parents(search):
+def _parents(search, *, source_du=-1.0, source_u=0.0, source_intercept=0.0):
     """The assembly takes u from A and v from B, so it repeats B exactly."""
     u, v = 'u{power: 1.0}', 'v{power: 1.0}'
     du, dv, dv2 = 'du/dx0{power: 1.0}', 'dv/dx0{power: 1.0}', 'd^2v/dx0^2{power: 1.0}'
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
         parents = [translate_equation({'u': f'{v} = {du}', 'v': relation}, search.pool, all_vars=['u', 'v'])
-                   for relation in (f'-1.0 * {du} + 0.0 * {u} = {dv2}', f'{v} = {dv}')]
+                   for relation in (f'{source_du} * {du} + {source_u} * {u} + {source_intercept} = {dv2}',
+                                    f'{v} = {dv}')]
     for parent in parents:
         for equation in parent.vals:
             equation.right_part_selected = True
@@ -58,6 +59,29 @@ def _parents(search):
 
 def _assemble(a, b, duplicate=True):
     return per_variable.assemble(a, 'u', b, 'v', ['u', 'v'], frozenset(), duplicate)
+
+
+@pytest.mark.parametrize('budget, source_u, source_intercept, rhs_count', [
+    (3, 0.25, 0.0, 2),  # two RHS terms fill the budget without an intercept
+    (2, 0.0, 0.0, 1),   # one RHS term fills the smallest legitimate budget
+    (3, 0.0, 0.25, 1),  # the native refit may fit an intercept in the spare slot
+    (2, 0.25, 0.0, None),
+])
+def test_reorientation_support_at_plain_rhs_capacity(prepared, budget, source_u, source_intercept, rhs_count):
+    a, b = _parents(prepared, source_u=source_u, source_intercept=source_intercept)
+    set_active_config(active_config().with_overrides(equation_terms_max_number=budget))
+    child = _assemble(a, b)
+    origin = getattr(child, '_cross_slot_reorientation', None)
+    if rhs_count is None:
+        assert origin is None
+    else:
+        assert len(origin['rhs']) == rhs_count
+        assert len(child.vals['u'].structure) == rhs_count + 1
+
+
+def test_reorientation_does_not_offer_intercept_only_support(prepared):
+    a, b = _parents(prepared, source_du=0.0, source_intercept=0.25)
+    assert not hasattr(_assemble(a, b), '_cross_slot_reorientation')
 
 
 def test_reorientation_uses_native_first_fit_and_preserves_other_slot(prepared):
