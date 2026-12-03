@@ -1,0 +1,880 @@
+{
+  "verified_utc": "2026-12-03T03:09:16.993534+00:00",
+  "case": "ns:30129802:0",
+  "candidate_system_id": 101019,
+  "package_commit": "f2382e4e9cde2fa807bc0a0789285b9a6c7f7246",
+  "package_sha256": "015f8d990969683fee3c0afd24a75586aa6ef7a9d24573dec5acbb86897b0f0b",
+  "portable_archive": {
+    "filename": "verified-panel.zip",
+    "sha256": "89295e4dbf7e96b554047a60af11d396bb714bae67d3fbbece1bf4ac7182c54a",
+    "members": {
+      "release-candidates.jsonl": "055c7fb500b2d4dd2977c324e38ed65533ee0dbb19c0ad71338af2f6f538a161",
+      "direct-pairs.jsonl": "8a5094981d7bd4be4c2c79c98580cae15f6c4e33e5acf0bdc6196b3532712384"
+    }
+  },
+  "source_receipts": {
+    "on": {
+      "case": {
+        "dataset": "ns",
+        "seed": 30129802,
+        "noise": 0,
+        "blind": false,
+        "arm": "native"
+      },
+      "package_sha256": "015f8d990969683fee3c0afd24a75586aa6ef7a9d24573dec5acbb86897b0f0b",
+      "started_utc": "2026-12-02T22:27:49+00:00",
+      "finished_utc": "2026-12-02T22:53:57+00:00",
+      "elapsed_seconds": 1567.4345549000427,
+      "treatment": "on",
+      "outputs": {
+        "archive.json.gz": "8a407beaf214c7908ce6d1bfd9e93d7dc85e69af0fb58de977ab94e8d827d2d9",
+        "handovers.json.gz": "6246adfde47b1d94a8e300d59eb98c013d9443c08a66e5702cb732e328164772",
+        "score.json": "17c2192a32609a5ebf915f726ad64bbc0bac74662ec4722b72f29248a09af4a2",
+        "score_evidence.json.gz": "9155eb38d3862add7a99ff12475651ab2aa3802e33f3be6759e3ef1abc26d056",
+        "paired.json.gz": "c5d758797c83aa93badfab0ac494b26bc8e6f9a003fbdb57079afaad5b89339f"
+      }
+    },
+    "off": {
+      "case": {
+        "dataset": "ns",
+        "seed": 30129802,
+        "noise": 0,
+        "blind": false,
+        "arm": "native"
+      },
+      "package_sha256": "015f8d990969683fee3c0afd24a75586aa6ef7a9d24573dec5acbb86897b0f0b",
+      "started_utc": "2026-12-02T22:28:30+00:00",
+      "finished_utc": "2026-12-02T22:56:01+00:00",
+      "elapsed_seconds": 1650.8875605999492,
+      "treatment": "off",
+      "outputs": {
+        "archive.json.gz": "9d62fc41998e8c829d0b55b4dc0f4a342e10774bc885f33d814a5315f4f84107",
+        "handovers.json.gz": "727bafbee1617d6a0421fc7e73b15b777aa4fa884b53ee78ab14ea9d4f4bd70b",
+        "score.json": "975fd0a5f36082f61b629c3847515d20c8ff5c654f3f33d0fbb9344600a4dee3",
+        "score_evidence.json.gz": "441a224ce5f445b9cdba0894d7825b046cac4aa67203afabedc66ec512d31e84",
+        "paired.json.gz": "038aeac9f11c44fb22224d404c6ca789a29cf22ff8f6a0cb738802d022811d9c"
+      }
+    }
+  },
+  "registered_direct_outcomes": {
+    "history": "both",
+    "active": "on_only",
+    "cumulative": "both"
+  },
+  "first_governing_handover": {
+    "on": {
+      "system_id": 6740,
+      "event": 6886,
+      "calls": 9175,
+      "after_epoch": 7,
+      "elapsed_seconds": 348.26965450006537,
+      "provenance": "native"
+    },
+    "off": {
+      "system_id": 6375,
+      "event": 6886,
+      "calls": 9175,
+      "after_epoch": 7,
+      "elapsed_seconds": 375.77424219995737,
+      "provenance": "native"
+    }
+  },
+  "scan": {
+    "scan_id": 676,
+    "phase": "offered",
+    "after_epoch": 149,
+    "logical_calls": 179415,
+    "handover_events": 107195,
+    "detail_id": 3,
+    "source_slot": "p",
+    "destination_slot": "u",
+    "distinct_pool_wrappers": true,
+    "target": [
+      [
+        "deriv of u",
+        "du/dx0",
+        [
+          1.0
+        ]
+      ]
+    ]
+  },
+  "offer_index": 86,
+  "route": {
+    "source_slot": "p",
+    "destination_slot": "u",
+    "source_system": [
+      [
+        "u",
+        [
+          [
+            "deriv of u",
+            "du/dx1",
+            [
+              1.0
+            ]
+          ]
+        ],
+        [
+          [
+            [
+              [
+                "deriv of p",
+                "dp/dx2",
+                [
+                  1.0
+                ]
+              ],
+              [
+                "poly of v",
+                "v",
+                [
+                  1.0
+                ]
+              ]
+            ],
+            -3.9560091732089777
+          ],
+          [
+            [
+              [
+                "deriv of u",
+                "d^3u/dx1^3",
+                [
+                  1.0
+                ]
+              ]
+            ],
+            -0.13481700486800816
+          ]
+        ],
+        0.0
+      ],
+      [
+        "v",
+        [
+          [
+            "deriv of v",
+            "dv/dx1",
+            [
+              1.0
+            ]
+          ]
+        ],
+        [
+          [
+            [
+              [
+                "deriv of u",
+                "du/dx2",
+                [
+                  1.0
+                ]
+              ]
+            ],
+            -0.9999920430586172
+          ]
+        ],
+        0.0
+      ],
+      [
+        "p",
+        [
+          [
+            "deriv of p",
+            "dp/dx2",
+            [
+              1.0
+            ]
+          ]
+        ],
+        [
+          [
+            [
+              [
+                "deriv of u",
+                "d^2u/dx1^2",
+                [
+                  1.0
+                ]
+              ]
+            ],
+            0.01000239695416659
+          ],
+          [
+            [
+              [
+                "deriv of u",
+                "d^2u/dx2^2",
+                [
+                  1.0
+                ]
+              ]
+            ],
+            0.010015749131939762
+          ],
+          [
+            [
+              [
+                "deriv of u",
+                "du/dx0",
+                [
+                  1.0
+                ]
+              ]
+            ],
+            -0.9999038755645236
+          ],
+          [
+            [
+              [
+                "deriv of u",
+                "du/dx1",
+                [
+                  1.0
+                ]
+              ],
+              [
+                "poly of v",
+                "v",
+                [
+                  1.0
+                ]
+              ]
+            ],
+            -1.0001573245642192
+          ],
+          [
+            [
+              [
+                "deriv of u",
+                "du/dx2",
+                [
+                  1.0
+                ]
+              ],
+              [
+                "poly of u",
+                "u",
+                [
+                  1.0
+                ]
+              ]
+            ],
+            -0.9999299826695431
+          ]
+        ],
+        0.0
+      ]
+    ],
+    "recipient_system": [
+      [
+        "u",
+        [
+          [
+            "deriv of u",
+            "du/dx1",
+            [
+              1.0
+            ]
+          ]
+        ],
+        [
+          [
+            [
+              [
+                "deriv of p",
+                "dp/dx2",
+                [
+                  1.0
+                ]
+              ],
+              [
+                "poly of v",
+                "v",
+                [
+                  1.0
+                ]
+              ]
+            ],
+            -3.9560091732089777
+          ],
+          [
+            [
+              [
+                "deriv of u",
+                "d^3u/dx1^3",
+                [
+                  1.0
+                ]
+              ]
+            ],
+            -0.13481700486800816
+          ]
+        ],
+        0.0
+      ],
+      [
+        "v",
+        [
+          [
+            "deriv of v",
+            "dv/dx1",
+            [
+              1.0
+            ]
+          ]
+        ],
+        [
+          [
+            [
+              [
+                "deriv of u",
+                "du/dx2",
+                [
+                  1.0
+                ]
+              ]
+            ],
+            -0.9999920430586172
+          ]
+        ],
+        0.0
+      ],
+      [
+        "p",
+        [
+          [
+            "deriv of p",
+            "dp/dx1",
+            [
+              1.0
+            ]
+          ]
+        ],
+        [
+          [
+            [
+              [
+                "deriv of u",
+                "du/dx2",
+                [
+                  1.0
+                ]
+              ],
+              [
+                "poly of v",
+                "v",
+                [
+                  1.0
+                ]
+              ]
+            ],
+            0.9998507778562741
+          ],
+          [
+            [
+              [
+                "deriv of v",
+                "d^2v/dx1^2",
+                [
+                  1.0
+                ]
+              ]
+            ],
+            0.010032368514577106
+          ],
+          [
+            [
+              [
+                "deriv of v",
+                "d^2v/dx2^2",
+                [
+                  1.0
+                ]
+              ]
+            ],
+            0.00995948149689202
+          ],
+          [
+            [
+              [
+                "deriv of v",
+                "dv/dx0",
+                [
+                  1.0
+                ]
+              ]
+            ],
+            -1.0000397102004377
+          ],
+          [
+            [
+              [
+                "deriv of v",
+                "dv/dx2",
+                [
+                  1.0
+                ]
+              ],
+              [
+                "poly of u",
+                "u",
+                [
+                  1.0
+                ]
+              ]
+            ],
+            -1.0001388328615903
+          ]
+        ],
+        0.0
+      ]
+    ],
+    "target": [
+      [
+        "deriv of u",
+        "du/dx0",
+        [
+          1.0
+        ]
+      ]
+    ],
+    "rhs": [
+      [
+        [
+          "deriv of p",
+          "dp/dx2",
+          [
+            1.0
+          ]
+        ]
+      ],
+      [
+        [
+          "deriv of u",
+          "du/dx1",
+          [
+            1.0
+          ]
+        ],
+        [
+          "poly of v",
+          "v",
+          [
+            1.0
+          ]
+        ]
+      ],
+      [
+        [
+          "deriv of u",
+          "d^2u/dx2^2",
+          [
+            1.0
+          ]
+        ]
+      ],
+      [
+        [
+          "deriv of u",
+          "du/dx2",
+          [
+            1.0
+          ]
+        ],
+        [
+          "poly of u",
+          "u",
+          [
+            1.0
+          ]
+        ]
+      ],
+      [
+        [
+          "deriv of u",
+          "d^2u/dx1^2",
+          [
+            1.0
+          ]
+        ]
+      ]
+    ],
+    "scan_id": 676,
+    "distinct_pool_wrappers": true
+  },
+  "fit_start_call": 179535,
+  "scored_point": [
+    66347,
+    179536
+  ],
+  "equation_point_first_call": 179536,
+  "exact_handover": {
+    "event": 107265,
+    "exact_orientation": true,
+    "other_slots_preserved": true
+  },
+  "exact_system_first_handover": {
+    "point_ids": [
+      66347,
+      8169,
+      28714
+    ],
+    "event": 107265,
+    "call": 179537,
+    "after_epoch": 149,
+    "elapsed_seconds": 1529.8667391000781,
+    "origin": 86
+  },
+  "placement": {
+    "system": [
+      66347,
+      8169,
+      28714
+    ],
+    "status": "admitted",
+    "survived_batch": true
+  },
+  "recorded_epoch_boundaries": [
+    {
+      "epoch": 149,
+      "calls": 178408,
+      "system_events": 106629,
+      "present": false
+    },
+    {
+      "epoch": 150,
+      "calls": 179616,
+      "system_events": 107295,
+      "present": true
+    }
+  ],
+  "candidate_equations": [
+    {
+      "point_id": 66347,
+      "slot": "u",
+      "target": [
+        [
+          "du/dx0",
+          [
+            [
+              "power",
+              1.0
+            ]
+          ]
+        ]
+      ],
+      "first_point_call": 179536,
+      "coefficients": [
+        [
+          [
+            [
+              "d^2u/dx1^2",
+              [
+                [
+                  "power",
+                  1.0
+                ]
+              ]
+            ]
+          ],
+          0.010003381118595308
+        ],
+        [
+          [
+            [
+              "du/dx0",
+              [
+                [
+                  "power",
+                  1.0
+                ]
+              ]
+            ]
+          ],
+          -1.0
+        ],
+        [
+          [
+            [
+              "d^2u/dx2^2",
+              [
+                [
+                  "power",
+                  1.0
+                ]
+              ]
+            ]
+          ],
+          0.010016747652496605
+        ],
+        [
+          [
+            [
+              "dp/dx2",
+              [
+                [
+                  "power",
+                  1.0
+                ]
+              ]
+            ]
+          ],
+          -1.0000839327192832
+        ],
+        [
+          [
+            [
+              "du/dx2",
+              [
+                [
+                  "power",
+                  1.0
+                ]
+              ]
+            ],
+            [
+              "u",
+              [
+                [
+                  "power",
+                  1.0
+                ]
+              ]
+            ]
+          ],
+          -1.0000251328899763
+        ],
+        [
+          [
+            [
+              "du/dx1",
+              [
+                [
+                  "power",
+                  1.0
+                ]
+              ]
+            ],
+            [
+              "v",
+              [
+                [
+                  "power",
+                  1.0
+                ]
+              ]
+            ]
+          ],
+          -1.000242822526471
+        ]
+      ],
+      "objectives": [
+        0.00018521787082049243,
+        0.004362305259495406
+      ]
+    },
+    {
+      "point_id": 8169,
+      "slot": "v",
+      "target": [
+        [
+          "dv/dx1",
+          [
+            [
+              "power",
+              1.0
+            ]
+          ]
+        ]
+      ],
+      "first_point_call": 18986,
+      "coefficients": [
+        [
+          [
+            [
+              "du/dx2",
+              [
+                [
+                  "power",
+                  1.0
+                ]
+              ]
+            ]
+          ],
+          -0.9999920430586172
+        ],
+        [
+          [
+            [
+              "dv/dx1",
+              [
+                [
+                  "power",
+                  1.0
+                ]
+              ]
+            ]
+          ],
+          -1.0
+        ]
+      ],
+      "objectives": [
+        2.4309384158905537e-05,
+        4.7024447994774314e-06
+      ]
+    },
+    {
+      "point_id": 28714,
+      "slot": "p",
+      "target": [
+        [
+          "dp/dx1",
+          [
+            [
+              "power",
+              1.0
+            ]
+          ]
+        ]
+      ],
+      "first_point_call": 73108,
+      "coefficients": [
+        [
+          [
+            [
+              "dv/dx0",
+              [
+                [
+                  "power",
+                  1.0
+                ]
+              ]
+            ]
+          ],
+          -1.0000397102004377
+        ],
+        [
+          [
+            [
+              "d^2v/dx2^2",
+              [
+                [
+                  "power",
+                  1.0
+                ]
+              ]
+            ]
+          ],
+          0.00995948149689202
+        ],
+        [
+          [
+            [
+              "d^2v/dx1^2",
+              [
+                [
+                  "power",
+                  1.0
+                ]
+              ]
+            ]
+          ],
+          0.010032368514577106
+        ],
+        [
+          [
+            [
+              "dp/dx1",
+              [
+                [
+                  "power",
+                  1.0
+                ]
+              ]
+            ]
+          ],
+          -1.0
+        ],
+        [
+          [
+            [
+              "du/dx2",
+              [
+                [
+                  "power",
+                  1.0
+                ]
+              ]
+            ],
+            [
+              "v",
+              [
+                [
+                  "power",
+                  1.0
+                ]
+              ]
+            ]
+          ],
+          0.9998507778562741
+        ],
+        [
+          [
+            [
+              "dv/dx2",
+              [
+                [
+                  "power",
+                  1.0
+                ]
+              ]
+            ],
+            [
+              "u",
+              [
+                [
+                  "power",
+                  1.0
+                ]
+              ]
+            ]
+          ],
+          -1.0001388328615903
+        ]
+      ],
+      "objectives": [
+        0.0004799613602865687,
+        0.005062579491619143
+      ]
+    }
+  ],
+  "terminal_membership": {
+    "active": [
+      0.00018521787082049243,
+      0.004362305259495406,
+      2.4309384158905537e-05,
+      4.7024447994774314e-06,
+      0.0004799613602865687,
+      0.005062579491619143
+    ],
+    "cumulative": [
+      0.00018521787082049243,
+      0.004362305259495406,
+      2.4309384158905537e-05,
+      4.7024447994774314e-06,
+      0.0004799613602865687,
+      0.005062579491619143
+    ]
+  },
+  "objective_names": [
+    "wape_u",
+    "dyad_u",
+    "wape_v",
+    "dyad_v",
+    "wape_p",
+    "dyad_p"
+  ],
+  "scope": "The linked object is recorded at its first truncation. Epoch and terminal membership identify the fitted system by its exact stored equation points."
+}

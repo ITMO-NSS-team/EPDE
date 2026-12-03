@@ -8,7 +8,7 @@ All 304 targeted package tests passed on the exact corrected release. The separa
 
 The worker observes exact duplicates, active support compatibility in the receiving pool, legal targets and conflicts, and proposal creation before the ordinary fitter runs. The trace records logical scored calls and eligible whole-system handover counts at each scan decision. Each offered raw support has a scan ID and identifies whether the native donor and receiver use distinct token-pool wrappers. The native fit origin reuses that same ID. Scans identify the timing of recorded decisions. A recorded legal target is insufficient to identify an unoffered exact governing support. [Scan recorder](scan_trace.py) · [Independent scan audit](audit_scan_trace.py)
 
-The primary experiment report remains in the original research study. The compact verifier exports complete joint active and cumulative numerical fronts with tied member identities. The standalone direct-arm comparison takes an explicit output root and verifies both arms against the same sealed source and observations. [Direct comparison](compare_release_arms.py) · [Portable evidence export](export_panel.py)
+The primary report describes paired recovery, fitted work and each transferable mechanism the traces can establish. The compact verifier exports the complete numerical active and cumulative fronts with ties. The direct-arm comparison checks both arms against the same sealed source and observations. [Primary report](../coupled_transfer_release_2026-12-02/findings.md) · [Direct comparison](compare_release_arms.py) · [Portable evidence export](export_panel.py)
 
 ## Reproducing the panel
 
@@ -17,7 +17,10 @@ The portable verifier reads the evidence format from the ZIP manifest. The earli
 ```powershell
 python export_panel.py --verify ../coupled_transfer_release_2026-12-02/diagnostic-22d7969-panel.zip
 python export_panel.py --verify verified-panel.zip
+python compare_union_fronts.py --verify
 ```
+
+The last command checks the Pareto fronts obtained by pooling the two arms within each matched case and front type. It reads both ZIPs in this directory, verifies a surviving opposite-arm dominance witness for each excluded member and checks every retained vector against the opposite arm. An arm-qualified system ID indexes the fitted equations in the main evidence bundle. [Union front reader](compare_union_fronts.py)
 
 Use the Windows benchmark environment and set `$checkout` to a clean checkout of the corrected package. From this directory, seal the two roots and register the 19 same-package off controls. These include one inviscid Burgers control and all 18 coupled cases. Start the two-lane runner with the explicit output root. The initial schedule fills both lanes with coupled cases and runs the scalar check as soon as a lane becomes free.
 

@@ -2,6 +2,7 @@
 coupled_transfer_pool_validation_2026-12-02/*.py text eol=lf
 coupled_transfer_pool_validation_2026-12-02/lorenz_identity/*.py text eol=lf
 coupled_transfer_pool_validation_2026-12-02/lorenz_identity/parity_fixture.json text eol=lf
+coupled_transfer_pool_validation_2026-12-02/wake-retention-proof.json text eol=crlf
 coupled_transfer_release_2026-12-02/verify_observations.py text eol=lf
 complementary_windows_2026-11-24/cpu_limit.py text eol=lf
 continuity_gate_2026-11-28/gate.py text eol=lf
