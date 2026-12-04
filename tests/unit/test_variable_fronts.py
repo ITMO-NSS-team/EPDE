@@ -332,3 +332,66 @@ class TestReadOnly:
         assert before == after
         now = nsga_search.optimizer.reported_front()
         assert len(now) == len(archive) and all(a is b for a, b in zip(now, archive))
+
+def test_per_record_reports_align_permuted_coordinates_and_isolate_variables(monkeypatch, tmp_path):
+    from epde.interface import results
+
+    class Vals(dict):
+        equation_keys = ('u', 'v')
+
+        def __iter__(self):
+            return iter(self.values())
+
+    labels = [dict(trajectory=r, metric=m, variable=v) for r in (0, 1)
+              for m in ('wape', 'instability') for v in ('u', 'v')]
+    values = [[1, 1, 2, 1, 1, 1, 2, 1],  # A
+              [2, 2, 1, 1, 2, 1, 1, 1],  # B trades off on u and loses on v
+              [1, 1, 2, 1, 1, 1, 2, 1],  # C ties A
+              [3, 0, 3, 2, 3, 1, 3, 1]]  # D trades off on v
+    monkeypatch.setattr(results, '_equation', lambda eq: {'text': eq})
+    def report(permuted):
+        rng = np.random.default_rng(42)
+        systems = []
+        for name, row in zip('ABCD', values):
+            order = rng.permutation(8) if permuted else range(8)
+            systems.append(SimpleNamespace(vals=Vals(u=name, v=name), obj_fun=[row[i] for i in order],
+                                           objective_labels=[labels[i] for i in order]))
+        search = SimpleNamespace(_resulting_population=[systems], multiobjective_mode=True,
+                                 optimizer=None, measurement_summary={})
+        result = results.DiscoveryResult.from_search(search)
+        path = tmp_path / 'projected.json'
+        result.save(path)
+        loaded = results.DiscoveryResult.load(path)
+        assert loaded.variable_fronts == result.variable_fronts
+        return {key: {row['equation']['text']: {(l['trajectory'], l['metric']): v
+                      for l, v in zip(row['objective_labels'], row['objectives'])}
+                      for row in rows} for key, rows in loaded.variable_fronts.items()}
+
+    reference = report(False)
+    assert set(reference['u']) == set('ABC') and set(reference['v']) == set('ACD')
+    for key, rows in reference.items():
+        for name, metrics in rows.items():
+            assert metrics == {(l['trajectory'], l['metric']): v for l, v in zip(labels, values['ABCD'.index(name)])
+                               if l['variable'] == key}
+    assert report(True) == reference
+    values[1][1] = 0.5
+    changed = report(True)
+    assert changed['u'] == reference['u']
+    assert set(changed['v']) == set('BD')
+
+def test_aggregate_report_aligns_labels_before_structure_comparison():
+    systems = [_stub_system((('X',), .1, .2), (('P',), .5, .6)),
+               _stub_system((('Y',), .2, .3), (('Q',), .4, .5))]
+    expected = PV.variable_fronts(systems)
+    labels = [dict(variable=v, metric=m) for m in ('wape', 'instability') for v in ('a', 'b')]
+    systems[0].objective_labels = labels
+    second = systems[1]
+    with pytest.raises(ValueError, match='unlabeled'):
+        PV.variable_fronts(systems)
+    order = [3, 0, 2, 1]
+    second.obj_fun = [second.obj_fun[i] for i in order]
+    second.objective_labels = [labels[i] for i in order]
+    assert PV.variable_fronts(systems) == expected
+    second.objective_labels[0] = second.objective_labels[1]
+    with pytest.raises(ValueError, match='distinct objective label'):
+        PV.variable_fronts(systems)

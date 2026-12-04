@@ -114,19 +114,17 @@ class DiscoveryResult:
         population = search._resulting_population
         levels, ranked, fronts = [], [], {}
         if search.multiobjective_mode:
-            from epde.optimizers.nsga.per_variable import variable_fronts
+            from epde.optimizers.nsga.per_variable import variable_front_report
             levels = [[_system(system) for system in level] for level in population]
             systems = (search.optimizer.reported_front() if hasattr(search.optimizer, 'reported_front')
                        else [s for level in population for s in level])
-            systems = list(systems)
-            owners = {id(eq): s for s in systems for eq in s.vals}
-            for key, items in variable_fronts(systems).items():
+            projected, labels = variable_front_report(systems)
+            for key, items in projected.items():
                 fronts[key] = []
                 for eq, values in items:
                     row = dict(equation=_equation(eq), objectives=list(values))
-                    labels = getattr(owners[id(eq)], 'objective_labels', None)
-                    if labels is not None:
-                        row['objective_labels'] = _json_value([label for label in labels if label['variable'] == key])
+                    if key in labels:
+                        row['objective_labels'] = _json_value(labels[key])
                     fronts[key].append(row)
         else:
             ranked = [_system(system) for system in population]

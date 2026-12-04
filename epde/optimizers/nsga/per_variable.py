@@ -121,10 +121,14 @@ def _first_per_label(labels, order) -> list:
 
 def plane_table(population):
     """The per-plane ranking of ``population`` (module docstring); arrays are n_eq x N."""
-    from epde.operators.multiobjective.moeadd_specific import _crowding_distances, equation_planes
-    keys = list(population[0].vals.equation_keys)
-    n_eq, N = len(keys), len(population)
+    from epde.operators.multiobjective.moeadd_specific import equation_planes
     planes, labels = equation_planes(population)
+    return _rank_planes(list(population[0].vals.equation_keys), planes, labels, len(population))
+
+
+def _rank_planes(keys, planes, labels, N):
+    from epde.operators.multiobjective.moeadd_specific import _crowding_distances
+    n_eq = len(keys)
     lev = np.array([plane_levels_fast(planes[e], labels[e]) for e in range(n_eq)], dtype=int).reshape(n_eq, N)
     partner = [[tuple(sorted(int(lev[f, i]) for f in range(n_eq) if f != e)) for i in range(N)]
                for e in range(n_eq)]
@@ -213,30 +217,62 @@ def plane_layers(T, population) -> list:
     return [[population[i] for i in range(len(population)) if best[i] == r] for r in sorted(set(best.tolist()))]
 
 
+def _report_planes(systems, keys, schemas):
+    """Align values by label, using the first system's coordinate order within each variable."""
+    if all(schema is None for schema in schemas):
+        matrix = np.asarray([s.obj_fun for s in systems], dtype=float)
+        return [matrix[:, i::len(keys)] for i in range(len(keys))], {}
+    if any(schema is None for schema in schemas):
+        raise ValueError('Cannot compare labeled and unlabeled objective vectors.')
+
+    first = schemas[0]
+    grouped = {key: [label for label in first if label['variable'] == key] for key in keys}
+    if not all(grouped.values()) or sum(map(len, grouped.values())) != len(first):
+        raise ValueError('Objective labels must cover the system variables exactly.')
+    order = [frozenset(label.items()) for label in first]
+    expected = set(order)
+    rows = []
+    for system, schema in zip(systems, schemas):
+        values = system.obj_fun
+        coords = [frozenset(label.items()) for label in schema]
+        if len(values) != len(coords) or len(coords) != len(expected) or set(coords) != expected:
+            raise ValueError('Each system must have one value for each distinct objective label.')
+        by_label = dict(zip(coords, values))
+        rows.append([by_label[label] for label in order])
+    matrix = np.asarray(rows, dtype=float)
+    planes = [matrix[:, [i for i, label in enumerate(first) if label['variable'] == key]] for key in keys]
+    return planes, grouped
+
+
 def variable_fronts(systems) -> dict:
-    """Every variable's own front over ``systems``: ``{key: [(equation, objectives), ...]}``. The list of a
-    key holds the first-level representatives of its plane (``plane_table(...).front``), one equation per
-    structure label, as the equation objects of the systems and the tuple of the equation's own objective
-    values, sorted by those values (the first objective first, ties in the systems' order)."""
+    """Return each variable's fitted equations and projected objective vectors."""
+    fronts, _ = variable_front_report(systems)
+    return fronts
+
+
+def variable_front_report(systems):
+    """Return projected fronts and their coordinate labels for live and portable reports."""
+    from epde.optimizers.moeadd.supplementary import _structure_label
     systems = list(systems)
     if not systems:
-        return {}
-    if any(getattr(f, 'full_vector_dominance', False) for f in getattr(systems[0], 'obj_funs', ()) or ()):
-        keys = systems[0].vals.equation_keys
-        values = np.array([s.obj_fun for s in systems])
-        result = {}
-        for e,key in enumerate(keys):
-            plane = values[:, e::len(keys)]
+        return {}, {}
+    keys = list(systems[0].vals.equation_keys)
+    planes, labels = _report_planes(systems, keys, [getattr(s, 'objective_labels', None) for s in systems])
+    if (any('trajectory' in label for group in labels.values() for label in group)
+            or any(getattr(f, 'full_vector_dominance', False) for f in getattr(systems[0], 'obj_funs', ()) or ())):
+        fronts = {}
+        for key, plane in zip(keys, planes):
             indices = np.flatnonzero(nondominated_mask(plane))
-            result[key] = [(systems[i].vals[key], tuple(plane[i])) for i in indices]
-        return result
-    T = plane_table(systems)
+            fronts[key] = [(systems[i].vals[key], tuple(plane[i])) for i in indices]
+        return fronts, labels
+    structures = [[_structure_label(s.vals[key]) for s in systems] for key in keys]
+    T = _rank_planes(keys, planes, structures, len(systems))
     fronts = {}
     for e, key in enumerate(T.keys):
         members = [(tuple(float(v) for v in np.atleast_1d(T.planes[e][i])), i) for i in np.flatnonzero(T.front[e])]
         members.sort()
         fronts[key] = [(systems[i].vals[key], objectives) for objectives, i in members]
-    return fronts
+    return fronts, labels
 
 
 def truncate(optimizer) -> None:
