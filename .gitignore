@@ -145,6 +145,8 @@ dmypy.json
 *.pdf
 
 # --- Experiment output ---
+/projects/pic/experiments/
+/projects/pic/experiments.storage-*/
 # Thesis workspace: retired Sep 2026. Nothing reads it and its files stay on
 # disk untracked (the thesis code itself is on main). The solver/PINN study
 # lives in projects/pinn.
