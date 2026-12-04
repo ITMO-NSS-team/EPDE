@@ -379,7 +379,7 @@ class TestCoverageTotality:
         'population', 'optimizer', 'net', 'additional_tokens',
         'cached_token_tensors', 'system', 'boundary_conditions', 'system_file',
         # data
-        'grids', 'entries', 'domain', 'data', 'ID', 'cache_id', 'grid',
+        'grids', 'entries', 'domain', 'data', 'ID', 'cache_id', 'grid', 'sample_key',
         'variable_names', 'example_tensor', 'mem_for_cache_frac',
         'mem_for_cache_abs',
         # reporting, not search configuration

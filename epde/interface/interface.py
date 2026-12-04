@@ -24,11 +24,12 @@ from collections import OrderedDict
 from functools import reduce, singledispatchmethod
 
 import epde.globals as global_var
+from epde.interface import token_pool
 from epde.interface.data import TrajectoryData, attach_inputs
 from epde.interface.results import DiscoveryResult
 from epde.interface.runtime import search_constructor, search_operation
 from epde.operators.common.objectives import ideal_point
-from epde.interface.search_config import (UNSET, active_config, build_tokens, check_auto_settings,
+from epde.interface.search_config import (UNSET, active_config, check_auto_settings,
                                           check_rps_params, check_target_axes_variables, collect_overrides,
                                           load_search_config, resolve_patience, resolve_plain_params,
                                           set_active_config, target_axes_of)
@@ -51,7 +52,6 @@ from epde.optimizers.single_criterion.strategy import BaselineDirector
 from epde.optimizers.single_criterion.supplementary import simple_sorting
 
 from epde.preprocessing.domain_pruning import DomainPruner
-from epde.operators.utils.default_parameter_loader import EvolutionaryParams
 
 from epde.decorators import BoundaryExclusion
 
@@ -65,6 +65,7 @@ from epde.preprocessing.preprocessor import PreprocessingPipe
 from epde.structure.domain import (VariableEntry, Trajectory, TrajectoriesManager, Domain,
                                    resolve_evaluation_stride)
 from epde.structure.main_structures import Equation, SoEq
+from epde.structure.evaluation_rows import search_fit_identity
 
 from epde.interface.token_family import TFPool, TokenFamily
 from epde.interface.type_checks import *
@@ -78,27 +79,57 @@ from epde.integrate import BoundaryConditions, SolverAdapter, SystemSolverInterf
 _pool_records = WeakKeyDictionary()
 
 
+def _validate_search_inputs(config, population, optimizer):
+    """A fresh search can take seed structures. Only resume restores fitted state."""
+    fitted_error = ('A fresh search requires unfitted starting structures. '
+                    'To continue a fitted run, use resume() with its checkpoint, original data and settings.')
+    populations = [population] if population is not None else []
+    if optimizer is not None:
+        destination, _ = search_fit_identity(config)
+        for cls, engine in ((NSGAOptimizer, 'nsga2'), (MOEADDOptimizer, 'moeadd'),
+                            (SimpleOptimizer, 'single_objective')):
+            if isinstance(optimizer, cls):
+                if engine != destination:
+                    raise ValueError(f'Cannot use optimizer {engine!r} in a {destination!r} search.')
+                break
+        if getattr(optimizer, '_pareto_history', None) or getattr(optimizer, '_archive', None):
+            raise ValueError(fitted_error)
+        carried = getattr(optimizer, 'pareto_levels', None)
+        if carried is None:
+            carried = getattr(optimizer, 'population', None)
+        if carried is not None:
+            populations.append(carried)
+    for supplied in populations:
+        if getattr(supplied, 'history', None):
+            raise ValueError(fitted_error)
+        candidates = getattr(supplied, 'population', supplied)
+        pending = getattr(supplied, 'unplaced_candidates', ())
+        for group in (candidates, pending):
+            for system in group:
+                for eq in system:
+                    if (getattr(eq, '_fit_search_identity', None) is not None
+                            or getattr(eq, '_plain_fit_generation', None) is not None
+                            or eq.right_part_selected or eq.weights_internal_evald or eq.weights_final_evald
+                            or eq.fitness_calculated or eq.stability_calculated or eq.aic_calculated):
+                        raise ValueError(fitted_error)
+
+
+def _optimizer_execution_options(optimize, options, *, multiobjective):
+    """Select the resolved options that the bound optimizer accepts by keyword."""
+    parameters = inspect.signature(optimize).parameters.values()
+    keyword_names = {param.name for param in parameters
+                     if param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)}
+    if any(param.kind == inspect.Parameter.VAR_KEYWORD for param in parameters):
+        # A search switched to a single-objective engine can still carry the
+        # multiobjective callback. Only custom methods declaring it consume it.
+        if not multiobjective and 'early_stopping_callback' not in keyword_names:
+            return {name: value for name, value in options.items() if name != 'early_stopping_callback'}
+        return options
+    return {name: value for name, value in options.items() if name in keyword_names}
+
+
 def simple_selector(sorted_neighbors, number_of_neighbors=4):
     return sorted_neighbors[:number_of_neighbors]
-
-
-class _Same(object):
-    """Compares by identity. Puts an object that has no usable value equality
-    (an evaluator, an array of tensors) into the pool key; holding the
-    reference keeps its identity from being reused."""
-    __slots__ = ('obj',)
-
-    def __init__(self, obj):
-        self.obj = obj
-
-    def __eq__(self, other):
-        return isinstance(other, _Same) and other.obj is self.obj
-
-    def __hash__(self):
-        return id(self.obj)
-
-    def __repr__(self):
-        return f'_Same({type(self.obj).__name__} at {id(self.obj):#x})'
 
 
 class EpdeSearch(object):
@@ -148,7 +179,7 @@ class EpdeSearch(object):
                  director_params=UNSET, operators=UNSET,
                  niching=UNSET, complementary_mating_prob=UNSET, engine=UNSET,
                  planned_duplicates=UNSET, cross_slot_reorientation=UNSET,
-                 memory_for_cache=UNSET, verbose_params=UNSET,
+                 memory_for_cache=UNSET, verbose_params=UNSET, record_candidate_history=UNSET,
                  **solver_kwargs):
         """Build a search from the grouped configuration.
 
@@ -216,11 +247,11 @@ class EpdeSearch(object):
             operators=operators, niching=niching,
             complementary_mating_prob=complementary_mating_prob, engine=engine,
             planned_duplicates=planned_duplicates, cross_slot_reorientation=cross_slot_reorientation,
-            memory_for_cache=memory_for_cache, verbose_params=verbose_params)
+            memory_for_cache=memory_for_cache, verbose_params=verbose_params,
+            record_candidate_history=record_candidate_history)
         overrides.update(solver_kwargs)
         self._config = cfg = load_search_config(config, overrides)
         self._custom_director = director is not None
-        self.measurement_summary = {}
         self.multiobjective_mode = cfg.objectives.multiobjective_mode
 
         # Must be published BEFORE the director is built: ``use_baseline``
@@ -237,14 +268,6 @@ class EpdeSearch(object):
 
         self._create_caches(cfg.runtime.memory_for_cache)
 
-        criteria = 'multi objective' if self.multiobjective_mode else 'single objective'
-
-        # Singleton, read during operator initialization below. It reads the
-        # active config set just above, so the per-operator parameters and the
-        # search settings they reference cannot disagree.
-        EvolutionaryParams.reset()
-        EvolutionaryParams()
-
         if director is not None:
             self.director = director
         else:
@@ -257,16 +280,12 @@ class EpdeSearch(object):
                 self.director = BaselineDirector()
                 builder = StrategyBuilder(EvolutionaryStrategy)
             self.director.builder = builder
-            # One merged override dict rather than two splats: the solver
-            # keys and evolution.operators both target the same
-            # add_base_param_to_operator path, and naming a key in both would
-            # otherwise be a "got multiple values" TypeError. An explicit
-            # operators entry wins, being the more specific statement.
             self.director.use_baseline(
                 use_solver=cfg.solver.use_solver,
                 second_objective=cfg.objectives.second_objective,
                 solver_backend=cfg.solver.solver_backend,
                 params=cfg.evolution.director_params,
+                operator_defaults=cfg.evolution.operators,
                 sparsity_cls=cfg.objectives.sparsity_cls,
                 sparsity_kwargs=cfg.objectives.sparsity_kwargs)
 
@@ -284,7 +303,7 @@ class EpdeSearch(object):
 
         self.pool = None
         self._pool_data = None              # the Trajectory objects the pool was built on
-        self.search_conducted = False
+        self._invalidate_fit()
 
         # Legacy: a search used to own exactly one implicit domain, built from
         # the constructor's coordinate_tensors. Keep it so the old
@@ -400,12 +419,26 @@ class EpdeSearch(object):
             population_size = evolution.population_size
         if solution_params is UNSET:
             solution_params = evolution.solution_params
+        # Assembly has already applied the operator-specific config and director
+        # overrides. Only an explicit setter argument supersedes those values.
+        director = getattr(self, 'director', None)
+        blocks = director.builder.blocks_labeled if director and director.builder else {}
+        selection = blocks['selection']._operator if 'selection' in blocks else None
+        neighborhood = selection.suboperators['neighborhood_selector'] if selection is not None else None
+        updater = (blocks['pareto_updater_compl']._operator.suboperators['pareto_level_updater']
+                   if 'pareto_updater_compl' in blocks else None)
         if neighbors_number is UNSET:
             neighbors_number = evolution.neighbors_number
+            if neighborhood is not None:
+                neighbors_number = neighborhood.params.get('number_of_neighbors', neighbors_number)
         if subregion_mating_limitation is UNSET:
             subregion_mating_limitation = evolution.subregion_mating_limitation
+            if selection is not None:
+                subregion_mating_limitation = selection.params.get('delta', subregion_mating_limitation)
         if PBI_penalty is UNSET:
             PBI_penalty = evolution.PBI_penalty
+            if updater is not None:
+                PBI_penalty = updater.params.get('PBI_penalty', PBI_penalty)
         if training_epochs is UNSET:
             training_epochs = evolution.training_epochs
         if early_stopping_patience is UNSET:
@@ -430,25 +463,12 @@ class EpdeSearch(object):
                                       'early_stopping_callback' : early_stopping_callback,
                                       'patience' : early_stopping_patience}
 
-        # Forward the user-facing MOEA/DD parameters to the operators of the
-        # strategy assembled in __init__ (previously these arguments were
-        # accepted but silently dropped, so the JSON defaults always applied).
-        director = getattr(self, 'director', None)
-        if director is not None and director.builder is not None:
-            blocks = director.builder.blocks_labeled
-            if 'selection' in blocks:
-                selection = blocks['selection']._operator
-                selection.params['delta'] = subregion_mating_limitation
-                # The operator-level neighbourhood count and the optimizer-level
-                # one are the same concept; the operator half used to be
-                # reachable only from the operator JSON, so the two could
-                # silently disagree.
-                neighborhood = selection.suboperators['neighborhood_selector']
-                if 'number_of_neighbors' in neighborhood.params:
-                    neighborhood.params['number_of_neighbors'] = neighbors_number
-            if 'pareto_updater_compl' in blocks:
-                pareto_updater = blocks['pareto_updater_compl']._operator
-                pareto_updater.suboperators['pareto_level_updater'].params['PBI_penalty'] = PBI_penalty
+        if selection is not None:
+            selection.params['delta'] = subregion_mating_limitation
+        if neighborhood is not None and 'number_of_neighbors' in neighborhood.params:
+            neighborhood.params['number_of_neighbors'] = neighbors_number
+        if updater is not None:
+            updater.params['PBI_penalty'] = PBI_penalty
 
     @search_operation
     def set_singleobjective_params(self, population_size=UNSET, solution_params=UNSET,
@@ -509,6 +529,8 @@ class EpdeSearch(object):
         # reaches SystemSolverInterface, not the caches. Cache's own
         # device/backend parameters stay, for the cupy work.
         global_var.init_caches(set_grids=True)
+        self._evaluation_context = global_var.samples_manager.context
+        self._evaluation_context.bind_runtime(self._runtime)
         self._mem_for_cache = memory_for_cache
         print(f'Set self._mem_for_cache as {self._mem_for_cache}')
 
@@ -855,14 +877,17 @@ class EpdeSearch(object):
         ``max_deriv_order``/``data_fun_pow``/``deriv_fun_pow`` describe the
         pool, not the sample, so they are resolved here and pushed into every
         trajectory through ``Trajectory.build``.
+
+        Once pool preparation changes the input binding, call ``fit`` before
+        reading live results. A result returned by ``discover`` remains usable.
         '''
         # if isinstance(data, Trajectory):
         #     data = [data,]
 
-        max_deriv_order, data_fun_pow, deriv_fun_pow = self._pool_structure(
-            max_deriv_order, data_fun_pow, deriv_fun_pow)
+        max_deriv_order, data_fun_pow, deriv_fun_pow = token_pool.resolve_settings(
+            self._config, max_deriv_order, data_fun_pow, deriv_fun_pow)
 
-        additional_tokens = self._resolve_token_families(additional_tokens)
+        additional_tokens = token_pool.resolve_families(self._config, additional_tokens)
         data = attach_inputs(self, data, additional_tokens, max_deriv_order)
         data = self._as_trajectories(data, legacy_kwargs, 'create_pool')
         if isinstance(data, Trajectory):
@@ -871,7 +896,7 @@ class EpdeSearch(object):
         self._validate_trajectories(data)
         self._resolve_auto_boundaries(data, max_deriv_order)
         self._check_evaluation_lattice(data)
-        self._bind_token_families(additional_tokens, data)
+        token_pool.bind_families(self._config, additional_tokens, data)
         self._build_pool(data, additional_tokens, max_deriv_order, data_fun_pow, deriv_fun_pow)
 
     def _build_pool(self, data, additional_tokens, max_deriv_order, data_fun_pow, deriv_fun_pow) -> None:
@@ -889,78 +914,43 @@ class EpdeSearch(object):
         reuse (a CacheStoredTokens label, a continuous-parameter bucket), and the
         cache never overwrites a label.
         """
-        strided = [trajectory for trajectory in data
-                   if getattr(getattr(trajectory, '_domain', None), 'evaluation_stride', None) is not None]
-        if strided and any(isinstance(family, ControlVarTokens) for family in additional_tokens):
-            # Its tensors go into the cache unmasked, so they would not line up
-            # with the lattice rows.
-            raise ValueError('ControlVarTokens are not supported under a row budget '
-                             '(domain.evaluation_stride).')
-        force = (self._pool_params(data, additional_tokens, max_deriv_order, data_fun_pow, deriv_fun_pow)
-                 != getattr(self, 'pool_params', None))
+        strided = token_pool.strided_trajectories(data, additional_tokens)
+        key = token_pool.pool_key(data, additional_tokens, max_deriv_order, data_fun_pow, deriv_fun_pow)
+        force = self._pool_data is None or key != getattr(self, 'pool_params', None)
         self._prepare_trajectories(data, additional_tokens, max_deriv_order, data_fun_pow, deriv_fun_pow,
                                    force=force)
-        # A family whose frequencies are found in the data (freq_from_data)
-        # gets them now: the trajectories are built and nothing has been drawn.
-        # Before pool_params is set, so a failure leaves the previous pool and
-        # its key consistent.
-        # Every family's frequencies are found first and installed only when all
-        # were found, so one failing family leaves the others untouched.
-        from_data = [family for family in additional_tokens
-                     if getattr(family, '_freq_from_data', None) is not None]
-        found = [family.frequencies_from_data(data) for family in from_data]
-        resolved = [(family.token_family.ftype, family.install_frequencies(values))
-                    for family, values in zip(from_data, found)]
-        deferred = [family for family in additional_tokens
-                    if getattr(family if isinstance(family, TokenFamily) else family._token_family,
-                               'deferred_params', None)]
-        if deferred:
-            raise ValueError('These token families still wait for values from the data and nothing resolves '
-                             f'them: {[getattr(f, "ftype", None) or f._token_family.ftype for f in deferred]}.')
-        # TODO: refactor! It is neccessary. Each sample must have a separate ANN?
+        resolved = token_pool.resolve_measured_frequencies(data, additional_tokens)
         if self._config.solver.use_solver:
             warnings.warn('Missing code for ANN pretraining!')
 
         self._register_trajectories(data)
-        declared_families = data[0].tokens + [
-            tf if isinstance(tf, TokenFamily) else tf.token_family for tf in additional_tokens]
-        self.pool = TFPool([family.for_search() for family in declared_families])
-        #TODO: add check, if all trajectories have the same tokens 
-        print(f'The cardinality of defined token pool is {self.pool.families_cardinality()}')
-        print(f'Among them, the pool contains {self.pool.families_cardinality(meaningful_only=True)}')
-        for ftype, values in resolved:
-            if isinstance(values, dict):
-                print(f'Frequencies of {ftype} found in the data, per axis: '
-                      f'{ {axis: list(axis_values) for axis, axis_values in values.items()} }')
-            else:
-                print(f'Frequencies of {ftype} found in the data: {list(values)}')
-        before = {id(family): list(family.tokens) for family in self.pool.families} if strided else None
-        # The cached derivative can be constant (e.g. a centred difference
-        # on an alternating signal) while the measured forward change varies.
-        # Let the existing rank checks operate on the actual forward columns.
-        if self._config.domain.evaluation_form != 'forward':
-            for family in self.pool.families:
-                family.chech_constancy()
-        if strided:
-            # Constancy is judged on the kept rows -- right for every scorer,
-            # which sees only those, but worth saying.
-            removed = [label for family in self.pool.families
-                       for label in before[id(family)] if label not in family.tokens]
-            if removed:
-                warnings.warn(f'Constant on the row-budget lattice, removed from the pool: {removed}.',
-                              global_var.EPDEUsageWarning, stacklevel=3)
-            self._warn_lattice_nyquist(strided, additional_tokens)
-        # The key last: if anything above raised, the next fit must not take the
-        # half-built pool for the one this key describes.
+        pool = token_pool.assemble(data, additional_tokens, resolved, strided,
+                                   self._config.domain.evaluation_form)
+        key = token_pool.pool_key(data, additional_tokens, max_deriv_order, data_fun_pow, deriv_fun_pow)
+        self.pool = pool
         self._remember_pool_data(data, additional_tokens)
-        self.pool_params = self._pool_params(
-            data, additional_tokens, max_deriv_order, data_fun_pow, deriv_fun_pow)
+        self.pool_params = key
 
     def _remember_pool_data(self, data, additional_tokens):
         self._pool_data = list(data)
         self._builtin_pool = self._builtin_token_families(additional_tokens)
         uploads = tuple(family for family in additional_tokens if getattr(family, 'token_tensors', None))
         _pool_records[self.pool] = tuple(ref(sample) for sample in data), uploads
+
+    def _invalidate_fit(self):
+        """Release results tied to the previous input binding."""
+        self.search_conducted = False
+        self.optimizer = None
+        self._candidate_history = None
+        self.measurement_summary = {}
+
+    def _reset_input_caches(self):
+        """Start binding new observations after validating their input description."""
+        self._invalidate_fit()
+        self._pool_data = None
+        global_var.grid_cache = Cache()
+        global_var.tensor_cache = Cache()
+        self._cache_mem_set = False
 
     @staticmethod
     def _validate_trajectories(data) -> None:
@@ -1017,6 +1007,10 @@ class EpdeSearch(object):
         if bad:
             raise TypeError('Incorrect type of additional tokens: expected '
                             f'TokenFamily/PreparedTokens objects, got {type(bad[0])}.')
+        # Preparing even one trajectory can replace tensors used by the current
+        # pool. Only a successful build can mark that binding reusable again.
+        self._invalidate_fit()
+        self._pool_data = None
         for trajectory in data:
             assert isinstance(trajectory, Trajectory), \
                 f'Individual trajectories have to be passed as Trajectory objects, instead got {type(trajectory)}.'
@@ -1043,32 +1037,15 @@ class EpdeSearch(object):
                 if tensors:
                     trajectory.uploadTokenTensors(family, tensors)
 
-    @staticmethod
-    def _register_trajectories(data) -> None:
+    def _register_trajectories(self, data) -> None:
         """The samples manager holds exactly these trajectories. Evaluators,
         fitness and the right-part selection walk every registered sample, so
         one left from an earlier fit would join this fit's data -- or, its
         tensors released, raise."""
-        global_var.samples_manager.reset()
+        manager = self._evaluation_context.manager
+        manager.reset()
         for trajectory in data:
-            global_var.samples_manager.addTrajectory(trajectory, domain=trajectory._domain)
-
-    @staticmethod
-    def _install_dimensionality(additional_tokens, trajectories) -> None:
-        """Size every ``dimensionality='auto'`` family (``TrigonometricTokens``, ``GridTokens``)
-        to the data: ``dim`` in 0 .. ndim - 1. Before the pool key is taken, so the key -- which
-        holds the families' parameters -- is the same on every fit of the same data."""
-        families = [family for family in additional_tokens
-                    if getattr(family, '_auto_dimensionality', False)]
-        if not families:
-            return
-        ndims = {len(trajectory._domain.initial_shape) for trajectory in trajectories}
-        if len(ndims) != 1:
-            raise ValueError(f"dimensionality='auto' token families need trajectories of one "
-                             f'dimensionality, got {sorted(ndims) or "none"}.')
-        ndim = ndims.pop()
-        for family in families:
-            family.install_dimensionality(ndim)
+            manager.addTrajectory(trajectory, domain=trajectory._domain)
 
     #: The boundary given to an 'auto' domain whose preprocessing cannot say how far its edge
     #: error reaches (a custom calculator or smoother without ``edge_reach``): the old default.
@@ -1162,62 +1139,8 @@ class EpdeSearch(object):
                     f'(evaluation_stride {trajectory._domain.evaluation_stride}): {reason}. '
                     'Lower domain.evaluation_stride.')
 
-    @staticmethod
-    def _warn_lattice_nyquist(trajectories, additional_tokens) -> None:
-        """Say when a trigonometric family's highest frequency is at or above
-        the Nyquist frequency of a strided axis: on the kept points its columns
-        alias -- they may turn constant or collinear, and the fit drops them.
-
-        ``'trigonometric'`` is ``sin(f x_d)``, an angular frequency on the axes
-        of its ``dim`` range; ``'phased_sine_1d'`` is ``sin(2 pi f x_0 + ...)``,
-        a cyclic one on axis 0. The frequencies are the family's grid when it
-        has one (a frequency band found in the data keeps the band as bounds),
-        else the upper bound of its continuous range.
-        """
-        for family in additional_tokens:
-            tf = family if isinstance(family, TokenFamily) else family.token_family
-            if tf.ftype == 'trigonometric':
-                dims = tf.token_params.get('dim', (0, 0))
-                axes, half_turn = range(int(dims[0]), int(dims[1]) + 1), np.pi
-            elif tf.ftype == 'phased_sine_1d':
-                axes, half_turn = (0,), 0.5
-            else:
-                continue
-            grid = (getattr(tf, 'param_grids', None) or {}).get('freq')
-            if isinstance(grid, dict):
-                highest = None                      # per axis, below
-            else:
-                highest = float(np.max(grid)) if grid is not None and len(grid) else float(tf.token_params['freq'][1])
-            for trajectory in trajectories:
-                domain = trajectory._domain
-                grids = domain.getGrids()
-                for axis in axes:
-                    if axis >= len(grids) or domain.evaluation_stride[axis] == 1:
-                        continue
-                    if isinstance(grid, dict):      # a grid per axis: this axis's own frequencies
-                        if axis not in grid:
-                            continue
-                        highest = float(np.max(grid[axis]))
-                    step = float(np.median(np.abs(np.diff(np.asarray(grids[axis]), axis=axis))))
-                    if highest * domain.evaluation_stride[axis] * step >= half_turn:
-                        warnings.warn(
-                            f'{tf.ftype}: frequency {highest:.4g} is at or above the Nyquist frequency '
-                            f'{half_turn / (domain.evaluation_stride[axis] * step):.4g} of axis {axis} on '
-                            f'trajectory {trajectory.ID}\'s row-budget lattice (stride '
-                            f'{domain.evaluation_stride[axis]}); its columns alias on the kept points.',
-                            global_var.EPDEUsageWarning, stacklevel=3)
-
     def _pool_built_on(self, data) -> bool:
-        """The current pool was built on exactly these Trajectory objects, they
-        are the registered samples, and their tensors are still cached (the
-        end-of-fit release drops them). Otherwise reusing it would evaluate
-        other data, or none."""
-        built_on = getattr(self, '_pool_data', None)
-        registered = list(global_var.samples_manager._traj.values())
-        return (built_on is not None and len(built_on) == len(data) == len(registered)
-                and all(old is new for old, new in zip(built_on, data))
-                and all(any(sample is trajectory for sample in registered) for trajectory in data)
-                and all(trajectory.tensors_cached for trajectory in data))
+        return token_pool.built_on(self._pool_data, data, global_var.samples_manager._traj.values())
         
     def _as_trajectories(self, data, legacy_kwargs: dict, where: str):
         """Accept the pre-refactor data form and return Trajectory objects.
@@ -1276,101 +1199,7 @@ class EpdeSearch(object):
         return [self.createTrajectory(dict(zip(names, arrays)), domain,
                                       cache_id=0, **forwarded)[1]]
 
-    def _pool_structure(self, max_deriv_order, data_fun_pow, deriv_fun_pow):
-        """Resolve the three settings that describe the pool, not the sample."""
-        if max_deriv_order is UNSET:
-            max_deriv_order = self._config.preprocessing.max_deriv_order
-        # Copy mutable derivative orders before saving the pool key.
-        if isinstance(max_deriv_order, list):
-            max_deriv_order = tuple(max_deriv_order)
-        if data_fun_pow is UNSET:
-            data_fun_pow = self._config.search_space.data_fun_pow
-        if deriv_fun_pow is UNSET:
-            deriv_fun_pow = self._config.search_space.deriv_fun_pow
-        return max_deriv_order, data_fun_pow, deriv_fun_pow
-
-    @staticmethod
-    def _pool_params(data, additional_tokens, max_deriv_order=None,
-                     data_fun_pow=None, deriv_fun_pow=None) -> dict:
-        """The key that decides whether an existing pool can be reused.
-
-        ``create_pool`` used to compute this and only print it, leaving
-        ``self.pool_params`` unset -- so a SECOND ``fit`` on the same object
-        raised AttributeError on the very check meant to protect it.
-
-        The orders and powers are taken from the REQUEST rather than off the
-        trajectory, because they are what the caller asked the pool to be
-        built for; all three change which token families exist, so all three
-        have to invalidate it.
-
-        Each additional family enters as a fingerprint (``_family_key``) read
-        off either a bare ``TokenFamily`` or a ``PreparedTokens`` wrapper, not
-        as its ``ftype`` alone: two trigonometric families with different
-        ranges or frequency grids are different pools. The data itself is not
-        in the key -- ``fit`` checks it by identity (``_pool_built_on``).
-        """
-        if data is None:
-            return None
-        return {'variable_names': data[0].variable_names,
-                'max_deriv_order': max_deriv_order,
-                'data_fun_pow': data_fun_pow,
-                'deriv_fun_pow': deriv_fun_pow,
-                'additional_tokens': [EpdeSearch._family_key(family) for family in additional_tokens]}
-
-    @staticmethod
-    def _family_key(family) -> tuple:
-        """What makes a token family the family it is: its type, labels, the
-        ranges, equality ranges and grids of its parameters, and -- compared by
-        identity -- its evaluation function and the tensors it ships. Computed
-        when asked, so a grid installed in place (``install_param_grid``)
-        changes it."""
-        tf = family if isinstance(family, TokenFamily) else family.token_family
-
-        def plain(value):
-            if isinstance(value, np.ndarray):
-                return _Same(value)
-            if isinstance(value, (list, tuple)):
-                return tuple(plain(v) for v in value)
-            if isinstance(value, dict):         # a grid per axis
-                return items(value)
-            return value
-
-        def items(mapping):
-            return tuple(sorted(((key, plain(value)) for key, value in (mapping or {}).items()),
-                                key=lambda pair: str(pair[0])))
-
-        def function(evaluator):
-            return _Same(getattr(evaluator, '_evaluator', evaluator))
-
-        deriv_evaluators = getattr(tf, '_deriv_evaluators', None) or {}
-        return (type(family).__name__, tf.ftype, getattr(tf, 'variable', None), tuple(getattr(tf, 'tokens', ())),
-                items(getattr(tf, 'status', None)),
-                items(getattr(tf, 'token_params', None)), items(getattr(tf, 'equality_ranges', None)),
-                items(getattr(tf, 'param_grids', None)), items(getattr(tf, 'derivs_ords', None)),
-                function(getattr(tf, '_evaluator', None)),
-                tuple(sorted(((str(key), function(value)) for key, value in deriv_evaluators.items()),
-                             key=lambda pair: pair[0])),
-                _Same(getattr(family, 'token_tensors', None)))
-
-    def _resolve_token_families(self, additional_tokens) -> list:
-        """Configured token families plus the ones passed at the call site.
-
-        The kwarg APPENDS rather than replacing, which is a deliberate
-        exception to the "a kwarg replaces wholesale" rule elsewhere: the two
-        sources carry disjoint kinds. Declarative families
-        (``TrigonometricTokens``, ``GridTokens``, ...) can live in the config;
-        the ones that need tensors or callables (``CacheStoredTokens``,
-        ``CustomTokens``, ``ExternalDerivativesTokens``, ...) cannot, so
-        replacing would make ``search_space.tokens`` useless for exactly the
-        scripts that need it. Set ``tokens: []`` in the config to drop the
-        configured families.
-        """
-        families = build_tokens(self._config.search_space.tokens)
-        if additional_tokens is None:
-            return families
-        if isinstance(additional_tokens, (TokenFamily, PreparedTokens)):
-            additional_tokens = [additional_tokens]
-        return families + list(additional_tokens)
+    _family_key = staticmethod(token_pool.family_key)
 
     def save_derivatives(self, variable:str, deriv: Dict[int, np.ndarray]):
         '''
@@ -1504,11 +1333,10 @@ class EpdeSearch(object):
             (single- and multiobjective). The default is None, matching no use of pre-defined optimizer.
         pool : TFPool, optional
             Pool of tokens, that can be explicitly passed. The default is None, matching no use of passed pool.
-        population : Population | ParetoLevels, optional
-            Population of candidate equatons, that can be optionally passed in explicit form. The type of objects
-            must match the optimization algorithm: epde.optimizers.single_criterion.optimizer.Population for 
-            single-objective mode and epde.optimizers.moeadd.moeadd.ParetoLevels for multiobjective optimization.
-            The default is None, specifing no passed population.
+        population : list of SoEq | Population | ParetoLevels, optional
+            Unfitted starting structures for a fresh search. A population container
+            must match the optimizer. To continue a fitted search, pass its epoch
+            checkpoint and original observations to ``resume``.
     
         Returns
         -------
@@ -1522,10 +1350,11 @@ class EpdeSearch(object):
         ``config`` is not changed, so the next ``fit`` starts from the
         constructor's values again.
         """
-        # TODO: ADD EXPLICITLY SENT POPULATION PROCESSING
         # A removed argument (e.g. the subset caps, now system_rps_params)
         # raises before this fit publishes anything.
         reject_removed(legacy_kwargs)
+        if population is not None or optimizer is not None:
+            _validate_search_inputs(self._config, population, optimizer)
         search_space = self._config.search_space
         if equation_terms_max_number is UNSET:
             equation_terms_max_number = search_space.equation_terms_max_number
@@ -1537,8 +1366,8 @@ class EpdeSearch(object):
                          search_space.system_rps_params)
         eq_sparsity_interval = self._seeding_interval(eq_sparsity_interval)
 
-        max_deriv_order, data_fun_pow, deriv_fun_pow = self._pool_structure(
-            max_deriv_order, data_fun_pow, deriv_fun_pow)
+        max_deriv_order, data_fun_pow, deriv_fun_pow = token_pool.resolve_settings(
+            self._config, max_deriv_order, data_fun_pow, deriv_fun_pow)
 
         # Publish the configuration THIS fit runs under. The constructor's
         # publish carries the constructor's values, so a fit-time
@@ -1552,27 +1381,32 @@ class EpdeSearch(object):
         # it travels to the population constructor only.)
         # Once preparation changes the live data, earlier equations and new
         # measurement geometry cannot describe the same fitted search.
-        self.search_conducted = False
+        self._invalidate_fit()
         set_active_config(self._config.with_overrides(
             equation_terms_max_number=equation_terms_max_number,
             equation_factors_max_number=equation_factors_max_number,
             max_deriv_order=max_deriv_order,
             data_fun_pow=data_fun_pow, deriv_fun_pow=deriv_fun_pow))
 
-        if pool is not None and pool is not self.pool:
+        if pool is not None and (pool is not self.pool or self._pool_data is None):
             source = _pool_records.get(pool)
             if source is not None:
+                records, uploads = source
                 if data is None:
-                    records, uploads = source
                     data = [sample() for sample in records]
                     if any(sample is None for sample in data):
                         raise ValueError('Pass data when the original pool records have been released.')
                     if additional_tokens is None:
                         additional_tokens = list(uploads)
+                elif pool is self.pool and additional_tokens is None:
+                    requested = data if isinstance(data, (list, tuple)) else (data,)
+                    if token_pool.same_trajectories([sample() for sample in records], requested):
+                        additional_tokens = list(uploads)
                 # Binding dimensions and frequency ranges must only change this search.
-                pool = copy(pool)
-                pool.families = list(pool.families)
-        additional_tokens = self._resolve_token_families(additional_tokens)
+                if pool is not self.pool:
+                    pool = copy(pool)
+                    pool.families = list(pool.families)
+        additional_tokens = token_pool.resolve_families(self._config, additional_tokens)
         data = attach_inputs(self, data, additional_tokens, max_deriv_order)
         data = self._as_trajectories(data, legacy_kwargs, 'fit')
 
@@ -1587,26 +1421,20 @@ class EpdeSearch(object):
             self._validate_trajectories(data)
             self._resolve_auto_boundaries(data, max_deriv_order)
             self._check_evaluation_lattice(data, active_config().search_space)
-        # Frequencies found in the data belong to that data: the reuse key does not
-        # see the data, so such a pool is rebuilt on every fit.
-        from_data = any(getattr(family, '_freq_from_data', None) is not None for family in additional_tokens)
-        # The key describes the pool, not the data: the pool is reused only when
-        # it was built on these very trajectories and their tensors survive.
         if pool is None:
-            self._bind_token_families(additional_tokens, data)
-            cur_params = self._pool_params(data, additional_tokens, max_deriv_order,
-                                           data_fun_pow, deriv_fun_pow)
-            if (self.pool is None or self.pool_params != cur_params or from_data
-                    or not self._pool_built_on(data)):
+            token_pool.bind_families(self._config, additional_tokens, data)
+            cur_params = token_pool.pool_key(data, additional_tokens, max_deriv_order,
+                                             data_fun_pow, deriv_fun_pow)
+            if self.pool is None or not token_pool.can_reuse(
+                    self.pool_params, cur_params, additional_tokens, self._pool_data, data,
+                    global_var.samples_manager._traj.values()):
                 self._build_pool(data, additional_tokens, max_deriv_order, data_fun_pow, deriv_fun_pow)
         else:
-            # No key for a pool built elsewhere: the next fit without one rebuilds.
-            self.pool = pool; self.pool_params = None
             trajectories = data if data is not None else list(global_var.samples_manager._traj.values())
             if not trajectories:
                 raise ValueError('Pass data with a pool that has no registered trajectories.')
-            self._install_dimensionality(additional_tokens, trajectories)
-            self._bind_token_families(self.pool.families, trajectories)
+            token_pool.install_dimensionality(additional_tokens, trajectories)
+            token_pool.bind_families(self._config, pool.families, trajectories)
             if data is not None:
                 # A passed pool still needs this fit's samples built and
                 # registered: evaluation reads them from the samples manager,
@@ -1615,6 +1443,10 @@ class EpdeSearch(object):
                 self._prepare_trajectories(data, additional_tokens, max_deriv_order,
                                            data_fun_pow, deriv_fun_pow, force=True)
                 self._register_trajectories(data)
+            # A supplied pool has no inferred grammar key. Publish it only
+            # after its data and families have been prepared successfully.
+            self.pool, self.pool_params = pool, None
+            if data is not None:
                 self._remember_pool_data(data, additional_tokens)
 
         if self._custom_fit:
@@ -1631,19 +1463,29 @@ class EpdeSearch(object):
             # A target_axes key must name one of the pool's variables.
             check_target_axes_variables(active_config().search_space.system_rps_params,
                                         [family.variable for family in self.pool.families_demand_equation])
-        self._prepare_evaluation_rows()
-        if population is not None and active_config().domain.evaluation_form == 'forward':
-            rows = global_var.samples_manager.evaluation_rows
-            for solution in getattr(population, 'population', population):
-                for equation in solution:
-                    rows.validate_candidate(equation)
-                solution.reset_state()
-        self._run_optimization(equation_terms_max_number, equation_factors_max_number,
-                               eq_sparsity_interval, optimizer, population)
+        try:
+            self._prepare_evaluation_rows()
+            if population is not None and active_config().domain.evaluation_form == 'forward':
+                rows = global_var.samples_manager.evaluation_rows
+                for solution in getattr(population, 'population', population):
+                    for equation in solution:
+                        rows.validate_candidate(equation)
+                    solution.reset_state()
+            self._run_optimization(equation_terms_max_number, equation_factors_max_number,
+                                   eq_sparsity_interval, optimizer, population)
+        except BaseException:
+            self._invalidate_fit()
+            raise
 
     @search_operation
     def discover(self, data, *, checkpoint=None, **fit_options):
-        """Return detached results. An optional path saves each completed epoch."""
+        """Return detached results. An optional checkpoint saves each completed epoch.
+
+        Built-in searches record complete fitted candidates and population
+        decisions in ``result.candidate_history``. Inspect ``result.cumulative_front``
+        for the full-history comparison. Set ``record_candidate_history=False``
+        when constructing the search to turn off this recording.
+        """
         if isinstance(data, (tuple, list)) and not data:
             raise ValueError('Discovery needs at least one trajectory')
         if checkpoint is None:
@@ -1679,6 +1521,7 @@ class EpdeSearch(object):
         checkpoint.begin()
         # A checkpoint must reference only base tensors reproducible from its
         # inputs, even if the caller fitted these same legacy trajectories earlier.
+        self._invalidate_fit()
         global_var.release_tensor_cache()
         self.pool_params = None
         self._pool_data = None
@@ -1695,59 +1538,14 @@ class EpdeSearch(object):
         """Snapshot the reported equations while the search's runtime is active."""
         return DiscoveryResult.from_search(self)
 
-    def _bind_token_families(self, families, trajectories):
-        """Resolve search-dependent token settings before comparing or building pools."""
-        from epde.operators.common.system_redundancy import validated_jet_symbols
-        from epde.structure.weak_rows import axes_of
-        for index, family in enumerate(families):
-            tf = (family if isinstance(family, TokenFamily) else family.token_family).for_search()
-            symbols = tf.status.get('jet_symbols')
-            if symbols is not None:
-                for trajectory in trajectories:
-                    ndim = len(trajectory._domain.initial_shape)
-                    try:
-                        validated_jet_symbols(tf.declared_tokens, symbols, ndim)
-                    except ValueError as exc:
-                        raise ValueError(f'Trajectory {trajectory.ID!r}: {exc}') from exc
-            if hasattr(tf, '_auto_frequency_defaults'):
-                tf = TrigonometricTokens.bind_frequency_mode(tf, self._config.supports_frequency_fitting)
-            if isinstance(family, TokenFamily):
-                families[index] = tf
-            else:
-                family._token_family = tf
-            self._install_dimensionality([family], trajectories)
-            if not tf.status.get('fit_frequencies'):
-                continue
-            if not self._config.supports_frequency_fitting:
-                raise ValueError('fit_frequencies requires plain weak fitting with plain derivative targets '
-                                 'or causal forward fitting.')
-            if not trajectories:
-                raise ValueError('fit_frequencies needs trajectories to determine the sampling Nyquist bound.')
-            grids = []
-            for trajectory in trajectories:
-                grid = trajectory.grids('full')
-                pointwise = ()
-                if self._config.domain.evaluation_form == 'forward':
-                    pointwise = (trajectory._domain._time_axis,) if self._config.domain.forward_space == 'weak' else range(len(grid))
-                grids.append(axes_of(grid, pointwise_axes=pointwise))
-            bounds = []
-            for axis in range(int(tf.token_params['dim'][1]) + 1):
-                if any(axis >= len(grid) or len(grid[axis]) < 2 for grid in grids):
-                    raise ValueError(f'Frequency axis {axis} needs at least two grid coordinates.')
-                steps = np.concatenate([np.diff(grid[axis]) for grid in grids])
-                if not np.all(np.isfinite(steps) & (steps > 0)):
-                    raise ValueError(f'Frequency axis {axis} needs finite, increasing coordinates.')
-                bounds.append(float(np.pi / steps.max()))
-            tf.status = dict(tf.status, frequency_nyquist=tuple(bounds))
-            tf.install_param_range('freq', (0., max(bounds)))
-
     def _prepare_weak_rows(self):
         return self._prepare_evaluation_rows()
 
     def _prepare_evaluation_rows(self) -> None:
         """Install fit-local measurements and capture their geometry on the search instance."""
-        manager = global_var.samples_manager
-        manager.evaluation_rows = None
+        context = self._evaluation_context
+        manager = context.manager
+        context.replace_rows(None)
         self.measurement_summary = {}
         cfg = active_config()
         if cfg.domain.evaluation_form == 'strong':
@@ -1780,7 +1578,7 @@ class EpdeSearch(object):
             rows = build_weak_rows(self.pool, manager, row_ok, target_axes=target_axes,
                                    window_products=cfg.domain.weak_window_products,
                                    window_gate=cfg.domain.weak_window_gate)
-        manager.evaluation_rows = rows
+        context.replace_rows(rows)
         print(f'{rows.form.capitalize()} measurement rows ({perf_counter() - start:.1f} s):')
         for (key, slot), plan in rows.plans.items():
             info = dict(form=rows.form, time_axis=manager[key]._domain._time_axis, shape=plan.shape,
@@ -1797,6 +1595,12 @@ class EpdeSearch(object):
     def _run_optimization(self, equation_terms_max_number, equation_factors_max_number,
                           eq_sparsity_interval, optimizer=None, population=None):
         """Build the optimizer for the current pool and run it."""
+        from epde.interface.candidate_history import CandidateHistory
+        from epde.optimizers.candidate_history import capture
+
+        self._candidate_history = None
+        if self._config.runtime.record_candidate_history and not self._custom_director and optimizer is None:
+            self._candidate_history = CandidateHistory(self._config.objectives)
         self.optimizer_init_params['population_instruct'] = {
             "pool": self.pool,
             "terms_number": equation_terms_max_number,
@@ -1807,13 +1611,14 @@ class EpdeSearch(object):
         self._stagnation = dict(key=None, still=0)
         init_params, exec_params = self._resolved_budget()
         if active_config().search_space.system_rps_mode == 'plain':
-            # Plain mode's per-fit state: its caches (library, Gram stores, group memo,
-            # token verdicts) are emptied and the variable order's generator, which
-            # draws on its own, is seeded once per fit
-            # (system_rps_params['variable_order_seed']).
+            # Each fit starts a fresh variable-order stream and empty operator caches.
             from epde.operators.common.plain_fit import start_fit
-            start_fit(resolve_plain_params(active_config())['variable_order_seed'],
+            plain = resolve_plain_params(active_config())
+            start_fit(plain['variable_order_seed'], context=self._evaluation_context,
                       cache_fits=not self._custom_fit and not self._custom_director and self._builtin_pool)
+            if plain['invariant_terms'] == 'keep':
+                from epde.operators.common.invariant_terms import suggest_refuse
+                suggest_refuse(self.pool, self._evaluation_context.manager)
         checkpoint = getattr(self, '_checkpoint', None)
         if checkpoint is not None:
             checkpoint.prepare(self, init_params)
@@ -1830,16 +1635,13 @@ class EpdeSearch(object):
                 self.multiobjective_mode, init_params,
                 self.director, population, self._second_objective)
 
-        # Pass only the exec params this optimizer's ``optimize`` accepts:
-        # SimpleOptimizer.optimize has no ``early_stopping_callback`` (a
-        # MOEA/D-only exec param that set_moeadd_params leaves behind when an
-        # EpdeSearch built multiobjective-by-default is run single-objective).
-        _exec_keys = set(inspect.signature(self.optimizer.optimize).parameters) - {'self'}
-        _exec_params = {k: v for k, v in exec_params.items() if k in _exec_keys}
         try:
-            self.optimizer.optimize(**_exec_params)
+            optimize = self.optimizer.optimize
+            options = _optimizer_execution_options(optimize, exec_params, multiobjective=self.multiobjective_mode)
+            with capture(self._candidate_history):
+                optimize(**options)
         finally:
-            global_var.samples_manager.plain_fits = None
+            self._evaluation_context.plain_fits = None
 
         print('The optimization has been conducted.')
         self.search_conducted = True
@@ -1958,11 +1760,14 @@ class EpdeSearch(object):
         optimizer.set_strategy(opt_strategy_director)
         return optimizer
 
+    def _require_fit(self):
+        if not self.search_conducted:
+            raise AttributeError('Pareto set of the best equations has not been discovered. Use ``self.fit`` method.')
+
     @property
     @search_operation
     def _resulting_population(self):
-        if not self.search_conducted:
-            raise AttributeError('Pareto set of the best equations has not been discovered. Use ``self.fit`` method.')
+        self._require_fit()
         if self.multiobjective_mode:
             return self.optimizer.pareto_levels.levels
         else:
@@ -2056,8 +1861,17 @@ class EpdeSearch(object):
             return {variable: [equation.text_form for equation, _ in front] for variable, front in fronts.items()}
         return {variable: [equation for equation, _ in front] for variable, front in fronts.items()}
 
+    def _solver_sample(self, sample_key):
+        manager = self._evaluation_context.manager
+        if sample_key is None:
+            keys = manager.trajecatoryIDs
+            if not keys:
+                raise RuntimeError('No trajectory is registered for the solver.')
+            sample_key = keys[0]
+        return manager[sample_key]
+
     @search_operation
-    def solver_forms(self, grids: list = None, num: int = 1, sample_key: int = None):
+    def solver_forms(self, grids: list = None, num: int = 1, sample_key: Union[int, str] = None):
         '''
         Method returns solver forms of the equations in a form of Python list.
 
@@ -2068,7 +1882,7 @@ class EpdeSearch(object):
             num (`int`): optional
                 How many Pareto levels (multiobjective) or solutions
                 (single-objective) to convert.
-            sample_key (`int`): optional
+            sample_key (`int` or `str`): optional
                 Which trajectory's grid the forms are built on. Defaults to the
                 first registered one. A search fitted on several samples has one
                 grid per sample, so there is no single "the" grid to fall back
@@ -2079,25 +1893,20 @@ class EpdeSearch(object):
         Returns:
             system form, suitable for solver
         '''
-        if sample_key is None:
-            sample_ids = global_var.samples_manager.trajecatoryIDs
-            if not sample_ids:
-                raise RuntimeError(
-                    'No trajectory is registered, so there is no grid to state '
-                    'the solver form on. Run fit (or create_pool) first.')
-            sample_key = sample_ids[0]
+        population = self._resulting_population
+        sample_key = self._solver_sample(sample_key).ID
 
         device = self._config.solver.device
         forms = []
         if self.multiobjective_mode:
-            for level in self._resulting_population[:min(num, len(self._resulting_population))]:
+            for level in population[:num]:
                 temp = []
                 for sys in level: #self.resulting_population[idx]:
                     temp.append(SystemSolverInterface(sys, device=device).form(
                         domain_key=sample_key, grids=grids))
                 forms.append(temp)
         else:
-            for sys in self._resulting_population[:min(num, len(self._resulting_population))]:
+            for sys in population[:num]:
                 forms.append(SystemSolverInterface(sys, device=device).form(
                     domain_key=sample_key, grids=grids))
         return forms
@@ -2125,7 +1934,7 @@ class EpdeSearch(object):
         """
         global_var.delete_cache()
         from epde.operators.common import plain_fit
-        plain_fit.release()
+        plain_fit.release(context=self._evaluation_context)
         self._pool_data = None
 
     @search_operation
@@ -2163,6 +1972,7 @@ class EpdeSearch(object):
         -------
         list of ``epde.structure.main_structures.SoEq objects``.
         '''
+        self._require_fit()
         return self.optimizer.pareto_levels.get_by_complexity(complexity)
 
     @search_operation
@@ -2172,7 +1982,7 @@ class EpdeSearch(object):
                 cache_params=UNSET, early_stopping_params=UNSET,
                 plotting_params=UNSET, training_params=UNSET, use_cache=UNSET,
                 use_fourier=UNSET, fourier_params=UNSET,
-                use_adaptive_lambdas=UNSET):
+                use_adaptive_lambdas=UNSET, *, sample_key: Union[int, str] = None):
         '''
         Predict state by automatically solving discovered equation or system. Employs solver implementation, adapted from 
         https://github.com/ITMO-NSS-team/torch_DE_solver.  
@@ -2186,11 +1996,13 @@ class EpdeSearch(object):
             Over/underdefined solution can happen, if the number of conditions is incorrect. The default value is None, 
             matching automatic construction of the required Dirichlet BC from data. 
         grid : list of np.ndarrays, optional
-            Grids, defining Cartesian coordinates, on which the equations will be solved. The default is None, specifing 
-            the use of grids, stored in cache during equation learning.
-        data : TYPE, optional
-            Dataset, from which the boundary conditions can be automatically created. The default is None, making use of
-            the training datasets, stored in cache during equation training.
+            Cartesian grids for prediction. Defaults to the full grid of the selected trajectory.
+        data : ndarray or mapping of variable names to arrays, optional
+            Observations on the prediction grid for automatic boundary conditions. When omitted,
+            boundary coordinates are looked up in the selected trajectory.
+        sample_key : int or str, optional
+            Trajectory supplying the default grid, observed coefficients and boundary values.
+            Defaults to the first registered trajectory.
         system_file : str, optional
             Filename for the pickled equation/system of equations. If passed, **system** can be None. The default is None, meaning no equation.
         solver_kwargs : dict, optional
@@ -2245,8 +2057,9 @@ class EpdeSearch(object):
         else:
             raise ValueError('Missing system, that was not passed in any form.')
         
+        trajectory = self._solver_sample(sample_key)
         if grid is None:
-            grid = global_var.grid_cache.get_all()[1]
+            grid = trajectory.grids()
         
         adapter = SolverAdapter(net = net, use_cache = use_cache) # var_number = len(system.vars_to_describe), 
         
@@ -2268,7 +2081,7 @@ class EpdeSearch(object):
         # so a caller's own compiling_params['mode'] was silently overwritten.
         adapter.change_parameter('mode', mode, param_dict_key = 'compiling_params')
         print(f'grid.shape is {grid[0].shape}')
-        solution_model = adapter.solve_epde_system(system = system, grids = grid, data = data, 
+        solution_model = adapter.solve_epde_system(system = system, domain_key=trajectory.ID, grids = grid, data = data,
                                                    boundary_conditions = boundary_conditions, 
                                                    mode = mode, use_cache = use_cache, 
                                                    use_fourier = use_fourier, fourier_params = fourier_params,
@@ -2282,6 +2095,7 @@ class EpdeSearch(object):
         equations from the population. Furthermore, the annotate of the candidate equations are made with LaTeX toolkit. 
         '''
         if self.multiobjective_mode:
+            self._require_fit()
             return self.optimizer.plot_pareto(dimensions=dimensions, **visulaizer_kwargs)
         else:
             raise NotImplementedError('Solution visualization is implemented only for multiobjective mode.')

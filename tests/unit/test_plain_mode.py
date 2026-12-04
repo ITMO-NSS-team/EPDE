@@ -22,6 +22,7 @@ Pinned here:
 * the initial population keeps at most half its members on the first level
   (every mode).
 """
+import builtins
 import warnings
 from collections import OrderedDict
 from copy import deepcopy
@@ -54,6 +55,39 @@ LEAKY = ({'u': f'0.5 * {DV} + 0.3 * {V_TOKEN} + 0.2 * {U_TOKEN} + 0.1 * {UV} + 0
           'v': f'0.4 * {DU} + 0.7 * {U_TOKEN} + 0.2 * {V_TOKEN} + 0.1 * {UV} + 0.0 = {DV}'},
          {'u': [0.5, 0.3, 0.2, 0.1, 0.0], 'v': [0.4, 0.7, 0.2, 0.1, 0.0]})
 PLAIN = {'system_rps_mode': 'plain', 'equation_terms_max_number': 6}
+SELECTOR_MODULES = {'equation_target_selection', 'system_target_selection', 'right_part_selection'}
+PLAIN_FIT_MODULES = {'plain_fit', 'fit_rules', 'fitness', 'objectives'}
+
+
+def test_fitting_and_scoring_do_not_import_the_selector():
+    import ast
+    import inspect
+    from epde.operators.common import fit_rules, fitness, objectives
+
+    for module in (plain_fit, fit_rules, fitness, objectives):
+        for node in ast.walk(ast.parse(inspect.getsource(module))):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                names = [alias.name for alias in node.names]
+                if isinstance(node, ast.ImportFrom) and node.module:
+                    names.append(node.module)
+                assert all(SELECTOR_MODULES.isdisjoint(name.split('.')) for name in names), module.__name__
+
+
+def test_plain_fitting_uses_no_selector_imports(uv_pool, monkeypatch):
+    original_import = builtins.__import__
+
+    def checked_import(name, globals=None, locals=None, fromlist=(), level=0):
+        caller = (globals or {}).get('__name__', '').rsplit('.', 1)[-1]
+        if caller in PLAIN_FIT_MODULES:
+            imported = set(name.split('.')).union(fromlist or ())
+            assert SELECTOR_MODULES.isdisjoint(imported), (caller, imported)
+        return original_import(name, globals, locals, fromlist, level)
+
+    system = _fresh(uv_pool)
+    with monkeypatch.context() as patch:
+        patch.setattr(builtins, '__import__', checked_import)
+        result = _run(system)
+    assert all(eq.weights_final_evald for eq in result.vals)
 
 
 def _fresh(pool, texts=LEAKY):
@@ -185,8 +219,8 @@ class TestTheFit:
                        for i, term in enumerate(eq.structure) if i != eq.target_idx)
 
     def test_only_the_equation_without_a_target_is_marked(self, uv_pool, monkeypatch):
-        original = rps._ensure_own_derivative
-        monkeypatch.setattr(rps, '_ensure_own_derivative',
+        original = plain_fit._ensure_own_derivative
+        monkeypatch.setattr(plain_fit, '_ensure_own_derivative',
                             lambda eq, max_iter=100: eq.main_var_to_explain != 'v' and original(eq))
         from epde.operators.common.objectives import LOSS_NAN_VAL
         system = _run(_fresh(uv_pool))
@@ -262,9 +296,11 @@ def test_cached_fit_rebuilds_candidate_and_reuses_declines(uv_pool, monkeypatch)
         monkeypatch.setattr(plain_fit, '_fit_linear_versions', decline)
         replay = plain_fit._linear_versions(eq, 5, coeff, {}, host, {})
         assert len(replay) == len(original) and not calls
+        generation = global_var.samples_manager.context.generation
         for before, after in zip(original, replay):
             assert before.text_form == after.text_form and before.target_idx == after.target_idx
             assert all(getattr(before, f.value_attr) == getattr(after, f.value_attr) for f in host.objectives)
+            assert before._plain_fit_generation is after._plain_fit_generation is generation
             assert not np.shares_memory(before.weights_final, after.weights_final)
             assert all(a is not b for a, b in zip(before.structure, after.structure))
             after.assert_state_invariants('cached plain fit')
@@ -308,12 +344,14 @@ class TestTheConstant:
         assert versions and seen and parent
         for memo in seen:
             assert memo is not parent and memo.keys() == parent.keys()
-            for tgt, (targets, features) in memo.items():
-                for part, parent_part in ((targets, parent[tgt][0]), (features, parent[tgt][1])):
-                    for key, array in part.items():
-                        assert not array.flags.writeable
-                        assert np.shares_memory(array, parent_part[key])
-                        assert parent_part[key].flags.writeable
+            for generation, entries in memo.items():
+                assert entries is not parent[generation] and entries.keys() == parent[generation].keys()
+                for target, parts in entries.items():
+                    for part, parent_part in zip(parts, parent[generation][target]):
+                        for key, array in part.items():
+                            assert not array.flags.writeable
+                            assert np.shares_memory(array, parent_part[key])
+                            assert parent_part[key].flags.writeable
         assert all(version._eval_cache == {} for version in versions)     # released after scoring
 
     def test_no_room_for_the_constant_fits_only_the_terms(self, uv_pool):
@@ -352,10 +390,12 @@ class TestTheConstant:
 class TestParityWithAssignment:
 
     def test_the_same_support_scores_the_same(self, uv_pool, monkeypatch):
+        from epde.operators.common import system_target_selection
+
         host, coeff_calc = _host_and_coeffs()
         monkeypatch.setattr(plain_fit, '_dominates', lambda a, b, attrs: False)
         # Every admissible subset becomes a candidate, not only the front.
-        monkeypatch.setattr(rps, '_admissible_front',
+        monkeypatch.setattr(system_target_selection, '_admissible_front',
                             lambda eligible, a, b, admissible: [i for i in eligible if admissible(i)])
         attrs = [filler.value_attr for filler in host.objectives]
         with using_config(**PLAIN):
@@ -712,17 +752,16 @@ def cubic_on_sinusoid():
         global_var.samples_manager.reset()
 
 
-def _recording_refusals(monkeypatch):
-    """Record the structure of every variant ``_pruned_to_reducible`` refuses
-    (plain mode imports it from the module at call time)."""
-    refused, real = [], rps._pruned_to_reducible
+def _recording_refusals(monkeypatch, fitting_module):
+    """Observe the shared support check at the fitting mode under test."""
+    refused, real = [], fitting_module._pruned_to_reducible
 
     def recording(variant):
         verdict = real(variant)
         if verdict:
             refused.append(frozenset(term.factors_labels for term in variant.structure))
         return verdict
-    monkeypatch.setattr(rps, '_pruned_to_reducible', recording)
+    monkeypatch.setattr(fitting_module, '_pruned_to_reducible', recording)
     return refused
 
 
@@ -738,7 +777,7 @@ class TestPrunedSupports:
     def test_round_off_zeros_cannot_leave_a_reducible_support(self, cubic_on_sinusoid,
                                                               monkeypatch):
         # Both versions, S and S+{1}, keep u'' u' at round-off: both are refused.
-        refused = _recording_refusals(monkeypatch)
+        refused = _recording_refusals(monkeypatch, plain_fit)
         host, coeff_calc = _host_and_coeffs()
         with using_config(**PLAIN):
             versions = plain_fit._versions(cubic_on_sinusoid, 5, coeff_calc, {}, host, {})
@@ -747,12 +786,14 @@ class TestPrunedSupports:
         assert refused == [round_off, round_off]
 
     def test_nor_in_assignment_mode(self, cubic_on_sinusoid, monkeypatch):
+        from epde.operators.common import system_target_selection
+
         eq = cubic_on_sinusoid
-        refused = _recording_refusals(monkeypatch)
+        refused = _recording_refusals(monkeypatch, system_target_selection)
         host, coeff_calc = _host_and_coeffs()
         # The round-off support is dominated here; every admissible subset
         # is built instead, as one on a front would be.
-        monkeypatch.setattr(rps, '_admissible_front',
+        monkeypatch.setattr(system_target_selection, '_admissible_front',
                             lambda eligible, a, b, admissible: [i for i in eligible if admissible(i)])
         with using_config(system_rps_mode='assignment', equation_terms_max_number=6):
             candidates = rps._equation_variants(eq, eq.target, frozenset(), coeff_calc, {}, host, {})

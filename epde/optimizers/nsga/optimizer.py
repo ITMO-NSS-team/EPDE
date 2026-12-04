@@ -39,6 +39,7 @@ import numpy as np
 
 import epde.globals as global_var
 from epde import _loop_stats
+from epde.optimizers.candidate_history import active_history, link_copy, outcome, set_epoch
 from epde.optimizers.moeadd.moeadd import MOEADDOptimizer
 from epde.optimizers.moeadd.supplementary import (DominanceRows, _dominance_view, check_dominance,
                                                   cycle_safe_ndl_update, cycle_safe_nds)
@@ -96,6 +97,7 @@ class NSGAOptimizer(MOEADDOptimizer):
                          nds_method=nds_method, ndl_update=ndl_update,
                          passed_population=passed_population, best_sol_vals=best_sol_vals,
                          weights_assigner=weights_assigner, population_floor=population_floor)
+        self.pareto_levels.uses_sectors = False
         self._archive = []
         self._record_archive_values = None
         self._mu = None
@@ -114,6 +116,18 @@ class NSGAOptimizer(MOEADDOptimizer):
         The members are compared all at once on their cached dominance rows
         (``DominanceRows``; archived systems are not changed in place), and one
         by one only when a view does not fit the rows."""
+        previous = self._archive if active_history() is not None else None
+        entered = self._archive_update(system)
+        if previous is not None:
+            outcome(system, 'archived' if entered else 'rejected', 'nsga.archive')
+            if entered and previous:
+                preserved = {id(member) for member in self._archive}
+                for member in previous:
+                    if id(member) not in preserved:
+                        outcome(member, 'unarchived', 'nsga.archive')
+        return entered
+
+    def _archive_update(self, system) -> bool:
         self._inserts += 1
         label = system.equations_labels
         view = _dominance_view(system)
@@ -137,8 +151,8 @@ class NSGAOptimizer(MOEADDOptimizer):
 
     def _insert_record_fit(self, system, values):
         """Strict Pareto archive of distinct fitted systems, including objective ties."""
-        from epde.operators.common.objectives import LOSS_NAN_VAL
-        if not np.isfinite(values).all() or np.any(values >= LOSS_NAN_VAL):
+        from epde.operators.multiobjective.moeadd_specific import has_degenerate_equation
+        if has_degenerate_equation(system) or not np.isfinite(values).all():
             return False
         rows = self._record_archive_values
         if rows is None:
@@ -153,7 +167,9 @@ class NSGAOptimizer(MOEADDOptimizer):
                 return False
         keep = ~(np.all(values <= rows, axis=1) & np.any(values < rows, axis=1))
         self._archive = [member for member, retain in zip(self._archive, keep) if retain]
-        self._archive.append(deepcopy(system))
+        archived = deepcopy(system)
+        self._archive.append(archived)
+        link_copy(system, archived)
         self._record_archive_values = np.vstack((rows[keep], values))
         return True
 
@@ -239,6 +255,20 @@ class NSGAOptimizer(MOEADDOptimizer):
             survivors.extend(level[k] for k in rest)
         return survivors
 
+    def _truncate_with_history(self, incumbents=None) -> None:
+        levels_obj = self.pareto_levels
+        previous = levels_obj.population if active_history() is not None else None
+        self._truncate()
+        if previous is not None:
+            surviving = {id(member) for member in levels_obj.population}
+            for member in previous:
+                was_active = incumbents is None or id(member) in incumbents
+                if id(member) in surviving:
+                    action = 'retained' if was_active else 'admitted'
+                else:
+                    action = 'removed' if was_active else 'rejected'
+                outcome(member, action, 'nsga.truncation')
+
     def _truncate(self) -> None:
         from epde.operators.multiobjective.moeadd_specific import niching_per_equation
         from epde.optimizers.nsga.per_variable import niching_per_variable, truncate
@@ -275,16 +305,19 @@ class NSGAOptimizer(MOEADDOptimizer):
         """After the epochs: the population is the archive plus the last
         generation, sorted, so the first level is the archive."""
         levels_obj = self.pareto_levels
+        history = active_history()
+        if history is not None:
+            history.set_active_population(levels_obj.population)
         from epde.interface.search_config import active_config
         if active_config().objectives.multisample_discrepancy == 'per_record':
-            from epde.operators.common.objectives import LOSS_NAN_VAL
+            from epde.operators.multiobjective.moeadd_specific import has_degenerate_equation
             # The archive holds all nondominated feasible fits. Only final
             # population fits missing from that first level need sorting.
             seen = {(tuple(member.obj_fun), _fitted_identity(member)) for member in self._archive}
             rest = []
             for member in levels_obj.population:
                 values = member.obj_fun
-                if not np.isfinite(values).all() or np.any(values >= LOSS_NAN_VAL):
+                if has_degenerate_equation(member) or not np.isfinite(values).all():
                     continue
                 key = (tuple(values), _fitted_identity(member))
                 if key not in seen:
@@ -332,6 +365,12 @@ class NSGAOptimizer(MOEADDOptimizer):
         listing the archive, and a truthy return stops the run."""
         assert self.best_obj is not None
         levels_obj = self.pareto_levels
+        # A stopped initialization checkpoint already holds the reported archive
+        # and its snapshot. Resume without replaying any initialization decisions.
+        if getattr(levels_obj, '_init_collapsed', False) and self._pareto_history:
+            return
+        if not start_epoch:
+            set_epoch(0)
         if len(levels_obj.population) == 0:
             linked = self.sector_processer.linked_blocks
             init_block = linked.blocks_labeled['initial_sorter']
@@ -347,8 +386,12 @@ class NSGAOptimizer(MOEADDOptimizer):
                 self._report()
             else:
                 self._archive = list(levels_obj.levels[0])
-            if not self._pareto_history:
-                self._pareto_history.append(self._snapshot())
+                for member in self._archive:
+                    outcome(member, 'archived', 'nsga.archive')
+                history = active_history()
+                if history is not None:
+                    history.set_active_population(levels_obj.population)
+            self._pareto_history.append(self._snapshot())
             if epoch_observer:
                 epoch_observer(0, True)
             return
@@ -364,11 +407,12 @@ class NSGAOptimizer(MOEADDOptimizer):
             for member in levels_obj.population:
                 self._archive_insert(member)
             if len(levels_obj.population) > self._mu:
-                self._truncate()
+                self._truncate_with_history()
         fraction = active_config().evolution.operators.get('MOEADDSelection', {}).get('parents_fraction', 0.2)
         generations = moeadd_parents_per_sector(self._mu, fraction)
 
         for epoch_idx in range(start_epoch, epochs):
+            set_epoch(epoch_idx + 1)
             with _loop_stats.timer('NSGA.epoch'):
                 if global_var.verbose.show_iter_idx:
                     print(f'\n----- NSGA-II : {epoch_idx + 1}-th epoch ({generations} generations) -----')
@@ -384,7 +428,7 @@ class NSGAOptimizer(MOEADDOptimizer):
                         if id(member) not in before:
                             self._archive_insert(member)
                     del incumbents
-                    self._truncate()
+                    self._truncate_with_history(before)
             self._hist.append(levels_obj.get_stats())
             snapshot = self._snapshot()
             self._pareto_history.append(snapshot)

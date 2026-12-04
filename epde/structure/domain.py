@@ -11,6 +11,7 @@ from functools import singledispatchmethod, singledispatch
 from epde.cache.cache_refactored import Cache, prepareVarTensor, uploadSimpleTokens, uploadGrids
 from epde.decorators import BoundaryExclusion
 from epde.preprocessing.domain_pruning import DomainPruner
+from epde.structure.evaluation_rows import EvaluationContext
 
 from epde.supplementary import define_derivatives
 from epde.evaluators import simple_function_evaluator # , trigonometric_evaluator
@@ -977,6 +978,24 @@ class Trajectory(object): # Pass around in evo. operators or init in globals. Us
         """Every stored token's full-grid tensor of this trajectory, by label (a shallow copy)."""
         return dict(self._raw_token_tensors)
 
+    def values_at(self, values, coordinates):
+        """Gather observed values at nodes of this trajectory's Cartesian grid."""
+        grids = self.grids()
+        if len(coordinates) != len(grids):
+            raise ValueError(f'Expected {len(grids)} coordinate arrays for trajectory {self.ID!r}.')
+        if all(np.array_equal(grid, points) for grid, points in zip(grids, coordinates)):
+            return values
+        indices = []
+        for axis, (grid, points) in enumerate(zip(grids, coordinates)):
+            axis_values = grid[(0,) * axis + (slice(None),) + (0,) * (grid.ndim - axis - 1)]
+            order = np.argsort(axis_values)
+            positions = np.searchsorted(axis_values, points, sorter=order)
+            indices.append(order[np.minimum(positions, len(order) - 1)])
+        indices = tuple(indices)
+        if any(not np.array_equal(grid[indices], points) for grid, points in zip(grids, coordinates)):
+            raise ValueError(f'Requested coordinates have no observed values on trajectory {self.ID!r}.')
+        return values[indices]
+
     def box_field(self, var_name: str) -> np.ndarray:
         """The preprocessed field of ``var_name`` on EVERY point of the
         interior box, grid-shaped -- what the cache holds without a row budget,
@@ -1047,17 +1066,31 @@ class Trajectory(object): # Pass around in evo. operators or init in globals. Us
     #         self.subdomains[domain_idx].set_cache(subcache, token_cache)
 
 class TrajectoriesManager(object):
-    def __init__(self):
-        # self.exists = True
+    def __init__(self, *, vc_modes_cache: Optional[dict] = None):
+        self.context = EvaluationContext(self, vc_modes_cache)
         self.reset()
 
     def reset(self):
         self._traj: Dict[int, Trajectory] = dict()
         self._domains: Dict[int, Domain] = dict()
         self._axis_ranges_memo = None                 # (grid state, ranges): axis_ranges()
-        #: Fit-local measurement provider. Strong evaluation reads the pointwise cache directly.
-        self.evaluation_rows = None
-        self.plain_fits = None  # bounded numeric results for this fit's native plain evaluator
+        self.context.reset_binding()
+
+    @property
+    def evaluation_rows(self):
+        return self.context.rows
+
+    @evaluation_rows.setter
+    def evaluation_rows(self, rows):
+        self.context.replace_rows(rows)
+
+    @property
+    def plain_fits(self):
+        return self.context.plain_fits
+
+    @plain_fits.setter
+    def plain_fits(self, fits):
+        self.context.plain_fits = fits
 
     @property
     def weak(self):
@@ -1083,16 +1116,12 @@ class TrajectoriesManager(object):
     def row_weights(self, slot: str, mode: Literal['dm', 'dmf'] = 'dm') -> Dict[int, np.ndarray]:
         """The row weights of equation slot ``slot`` per trajectory. Strong rows: the boundary-masked
         test function (``gFunc(mode)``). Weak rows: ones, one per row of the slot's window lattice."""
-        if self.evaluation_rows is not None:
-            return self.evaluation_rows.weights(slot)
-        return self.gFunc(mode)
+        return self.context.row_weights(slot, mode)
 
     def row_shapes(self, slot: str) -> Dict[int, tuple]:
         """The row lattice of equation slot ``slot`` per trajectory: the interior box (strong rows) or the
         slot's window lattice (weak rows)."""
-        if self.evaluation_rows is not None:
-            return self.evaluation_rows.shapes(slot)
-        return self.inner_shapes
+        return self.context.row_shapes(slot)
 
     def addTrajectory(self, trajectory: Trajectory, domain: Domain):
         print(f'Added trajectory {trajectory.ID} to exist. traj: {self._traj.keys()}')
@@ -1104,8 +1133,6 @@ class TrajectoriesManager(object):
                 and self._traj[trajectory.ID] is not trajectory):
             raise KeyError(f'Trajectory with key {trajectory.ID}')
 
-        self._traj[trajectory.ID] = trajectory
-        self._axis_ranges_memo = None
         if domain._ID not in self._domains.keys():
             self._domains[domain._ID] = domain
         elif self._domains[domain.ID] is not domain:
@@ -1113,6 +1140,10 @@ class TrajectoriesManager(object):
             if (previous._time_axis != domain._time_axis or not np.array_equal(previous.g_func, domain.g_func)
                     or not all(np.array_equal(a, b) for a, b in zip(previous.getGrids(), domain.getGrids()))):
                 raise ValueError(f'Domain ID {domain.ID!r} names different geometries in one fit')
+        if trajectory.ID not in self._traj:
+            self.context.reset_binding()
+        self._traj[trajectory.ID] = trajectory
+        self._axis_ranges_memo = None
 
     @property
     def inner_shapes(self):
@@ -1141,7 +1172,7 @@ class TrajectoriesManager(object):
 
     def __getitem__(self, key) -> np.ndarray:
         if key not in self._traj:
-            raise KeyError(f"Missing key {key} from trajectories: {self._traj.keys}")
+            raise KeyError(f"Missing key {key!r} from trajectories: {tuple(self._traj)}")
         
         return self._traj[key]
 

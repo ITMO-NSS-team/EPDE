@@ -18,7 +18,7 @@ from epde.operators.common.coeff_calculation import LinRegBasedCoeffsEquation
 from epde.operators.common.fitness import SolverFreeFitness
 from epde.operators.common.objectives import Discrepancy, Instability
 from epde.operators.common.sparsity import LASSOSparsity
-from epde.operators.utils.default_parameter_loader import EvolutionaryParams
+from epde.interface.search_config import active_config
 from epde.operators.utils.operator_mappers import map_operator_between_levels
 from epde.operators.utils.template import CompoundOperator
 
@@ -275,8 +275,7 @@ def main():
     print("CUDA available:", torch.cuda.is_available())
 
     # Initialize fitness operator
-    params = EvolutionaryParams()
-    operator_params = params.get_default_params_for_operator('SolverFreeFitness')
+    operator_params = active_config().evolution.operators['SolverFreeFitness'].copy()
     print('Operator params:', operator_params)
 
     fitness_operator = OperatorFactory.create_fitness_operator(operator_params)

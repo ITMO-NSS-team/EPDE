@@ -15,7 +15,6 @@ import torch
 
 import epde.globals as g
 from epde.interface.runtime import random_state, restore_random_state
-from epde.interface.search_config import active_config
 from epde.operators.common import fill_prune, plain_fit
 
 
@@ -44,15 +43,23 @@ def _manifest(search, init_params):
         digest.update(path.relative_to(root).as_posix().encode())
         digest.update(path.read_bytes().replace(b'\r\n', b'\n'))
     data = []
-    for key, traj in g.samples_manager._traj.items():
+    for key, traj in search._evaluation_context.manager._traj.items():
         specification = getattr(traj._preprocessor_pipeline, 'specification', None)
         data.append([key, getattr(traj, 'axis_names', None), specification, traj._domain._time_axis,
                      traj.variable_names, traj.grids(), traj._domain.g_func,
                      [traj.raw_field(name) for name in traj.variable_names], traj._derivs, traj.raw_tokens(),
                      [getattr(entry, 'derivatives', None) for entry in traj._entries]])
-    config = active_config().as_dict()
+    config = search.config.as_dict()
     config['evolution'].pop('training_epochs')
     initialization = {k: v for k, v in init_params.items() if k != 'population_instruct'}
+    if search.multiobjective_mode and search.config.evolution.engine == 'moeadd':
+        # These public setter values live on the assembled operators. The
+        # neighbor count already travels with the optimizer's init parameters.
+        blocks = search.director.builder.blocks_labeled
+        selection = blocks['selection']._operator
+        survival = blocks['pareto_updater_compl']._operator.suboperators['pareto_level_updater']
+        initialization['subregion_mating_limitation'] = selection.params['delta']
+        initialization['PBI_penalty'] = survival.params['PBI_penalty']
     structure = dict(init_params['population_instruct'])
     structure.pop('pool')
     families = [[f.ftype, f.tokens, f.token_params, f.status, f.equality_ranges, getattr(f, 'param_grids', {})]
@@ -110,10 +117,12 @@ class EpochCheckpoint:
 
     def prepare(self, search, init_params):
         self.manifest = _manifest(search, init_params)
-        self.refs = {('pool',): search.pool, ('search',): search, ('manager',): g.samples_manager}
+        context = search._evaluation_context
+        self.refs = {('pool',): search.pool, ('search',): search, ('manager',): context.manager,
+                     ('evaluation_generation',): context.generation}
         for i, family in enumerate(search.pool.families):
             self.refs['family', i] = family
-        for key, traj in g.samples_manager._traj.items():
+        for key, traj in context.manager._traj.items():
             self.refs['trajectory', key] = traj
             self.refs['domain', key] = traj._domain
             for i, entry in enumerate(traj._entries):
@@ -134,23 +143,26 @@ class EpochCheckpoint:
                     state = reader.load()
             self.completed, self.stopped = state['epoch'], state['stopped']
             search.optimizer = state['optimizer']
+            search._candidate_history = state['candidate_history']
             search._stagnation = state['stagnation']
-            plain_fit.restore_checkpoint_state(state['plain'])
-            fill_prune.restore_checkpoint_state(state['fill_prune'])
+            plain_fit.restore_checkpoint_state(state['plain'], context)
+            fill_prune.restore_checkpoint_state(state['fill_prune'], context)
             g.tensor_cache.memory_default.update(state['tensors'])
             g.tensor_cache.memory_normalized.update(state['normalized'])
-            if g.samples_manager.evaluation_rows is not None:
-                vars(g.samples_manager.evaluation_rows).update(state['row_state'])
+            if context.rows is not None:
+                vars(context.rows).update(state['row_state'])
             g.history = state['history']
-            g.vc_modes_cache.update(state['modes'])
+            context.vc_modes_cache.update(state['modes'])
             restore_random_state(state['rng'])
 
     def save(self, search, epoch, stopped):
-        rows = g.samples_manager.evaluation_rows
+        context = search._evaluation_context
+        rows = context.rows
         state = dict(epoch=int(epoch), stopped=bool(stopped), optimizer=search.optimizer,
-                     stagnation=search._stagnation, history=g.history, modes=g.vc_modes_cache,
+                     candidate_history=search._candidate_history,
+                     stagnation=search._stagnation, history=g.history, modes=context.vc_modes_cache,
                      tensors=g.tensor_cache.memory_default, normalized=g.tensor_cache.memory_normalized,
-                     rng=random_state(), plain=plain_fit.checkpoint_state(), fill_prune=fill_prune.checkpoint_state(),
+                     rng=random_state(), plain=plain_fit.checkpoint_state(context), fill_prune=fill_prune.checkpoint_state(context),
                      row_state={k: getattr(rows, k) for k in ('_columns', '_last_frequency_column',
                                 'frequency_fits', 'frequency_solves', '_observed_frequencies') if rows is not None})
         with tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False) as file:

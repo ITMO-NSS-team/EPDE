@@ -113,13 +113,7 @@ class MOEADDSelection(CompoundOperator):
         parents_number = min(max(2, parents_number_counted), len(objective.population))
                              
         from epde.operators.multiobjective.moeadd_specific import niching_per_equation
-        from epde.operators.common.right_part_selection import set_mating_sector
         per_equation = niching_per_equation(objective.population)
-        # The sector the next offspring belong to, for variant_pick='sector'
-        # (read by the system right-part selector; no random draw here).
-        set_mating_sector(self_args['weights'][self_args['weight_idx']], objective.normalizer,
-                          self_args['weight_idx'] % len(objective.population[0].vals)
-                          if per_equation else None)
         if np.random.uniform() < self.params['delta']:
             selected_regions_idxs = self.suboperators['neighborhood_selector'].apply(self_args['neighborhood_vectors'][self_args['weight_idx']],
                                                                                      arguments = subop_args['neighborhood_selector'])
@@ -132,7 +126,7 @@ class MOEADDSelection(CompoundOperator):
                     objective.population, self_args['weight_idx'] % len(objective.population[0].vals),
                     self_args['weights'], objective.normalizer)
             else:
-                candidate_solution_domains = [candidate.get_domain(self_args['weights'])
+                candidate_solution_domains = [objective.sectors.get_domain(candidate, self_args['weights'])
                                               for candidate in objective.population]
             solution_mask = [domain in selected_regions_idxs for domain in candidate_solution_domains]
             available_in_proximity = sum(solution_mask)
@@ -218,11 +212,8 @@ class MOEADDSelectionConstrained(CompoundOperator):
         parents_number = int(len(objective.population) * self.params['parents_fraction'] * multiplier)
         if np.random.uniform() < self.params['delta']:
             selected_regions_idxs = self.suboperators['neighborhood_selector'].apply(self_args['neighborhood_vectors'][self_args['weight_idx']])
-            candidate_solution_domains = list(map(lambda x: x.get_domain(self_args['weights']), [candidate for candidate in 
-                                                                                                 objective.population]))
-    
-            solution_mask = [(objective.population[solution_idx].get_domain(self_args['weights']) in selected_regions_idxs) 
-                             for solution_idx in candidate_solution_domains]
+            solution_mask = [objective.sectors.get_domain(candidate, self_args['weights']) in selected_regions_idxs
+                             for candidate in objective.population]
             available_in_proximity = sum(solution_mask)
             parent_idxs = np.random.choice([idx for idx in np.arange(len(objective.population)) if solution_mask[idx]], 
                                             size = min(available_in_proximity, parents_number), 

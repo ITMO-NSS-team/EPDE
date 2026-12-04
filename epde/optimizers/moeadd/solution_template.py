@@ -10,6 +10,7 @@ import numpy as np
 from abc import ABC, abstractmethod
 
 from epde.optimizers.moeadd.supplementary import acute_angle
+from epde.structure.mating import CrossoverParticipant, CrossoverSelectionCounter
 
 
 def get_domain_idx(solution, weights, obj_normalizer=None) -> int:
@@ -62,25 +63,7 @@ def get_domain_idx(solution, weights, obj_normalizer=None) -> int:
     return np.fromiter(map(angle, weights), dtype=float).argmin()
 
 
-class CrossoverSelectionCounter(object):
-    """
-    Counter of individs participating in the crossover
-    """
-    def __init__(self):
-        self.reset()
-
-    def reset(self):
-        self._counter = 0
-
-    def incr(self):
-        self._counter += 1
-
-    def __call__(self):
-        return self._counter
-
-
-
-class MOEADDSolution(ABC):
+class MOEADDSolution(CrossoverParticipant, ABC):
     """
     Abstract superclass of the moeadd solution. *__hash__* method must be declared in the subclasses. 
     Overloaded *__eq__* method of MOEADDSolution uses strict equatlity between self.vals attributes,
@@ -174,24 +157,4 @@ class MOEADDSolution(ABC):
 
     @abstractmethod
     def __hash__(self):
-        raise NotImplementedError(
-            
-            'The hash needs to be defined in the subclass')
-
-    def incr_counter(self, incr_val: int = 1):
-        """
-        Increase counter of allowed participations in the crossover process for and individual.
-
-        Args:
-            incr_val (`int`): Value, for which the counter is increased.
-                Optional, the default is 1.
-
-        """
-        for i in range(incr_val):
-            self.crossover_selected_times.incr()
-
-    def crossover_times(self):
-        return self.crossover_selected_times()
-
-    def reset_counter(self):
-        self.crossover_selected_times.reset()
+        raise NotImplementedError('The hash needs to be defined in the subclass')

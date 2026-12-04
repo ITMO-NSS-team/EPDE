@@ -17,11 +17,9 @@ import torch.nn.functional as F
 # device = torch.device('cpu') # TODO: make system-agnostic approach
 
 from epde.cache.cache_refactored import Cache
-from epde.structure.domain import TrajectoriesManager
 
 from epde.cache.ctrl_cache import ControlNNContainer
 from epde.supplementary import create_solution_net, AutogradDeriv
-from epde.preprocessing.smoothers import NN
 
 
 # ---------------------------------------------------------------------------
@@ -45,12 +43,9 @@ from epde.preprocessing.smoothers import NN
 # ``freq_coef``, ``mode_decouple``) now live on ``VaryingCoefSetup``.
 
 # Basis resolution per ``(grid_shape, main_var, trajectory)`` for the
-# varying-coefficient stability estimator, resolved once from that trajectory's
-# Taylor microscale and reused for every candidate so the basis is identical
-# across individuals. It also holds the once-per-key markers of the K fallback
-# warning. Cleared by
-# ``init_caches``: a stale per-axis resolution from a previous search must not
-# bleed into a new one, since the source data or grid shape may both differ.
+# varying-coefficient stability estimator. It holds Taylor microscale mode
+# counts and once-per-key fallback warnings for the currently bound data.
+# The trajectory manager clears it when resetting the bindings.
 vc_modes_cache: dict = {}
 
 
@@ -73,13 +68,12 @@ def init_caches(set_grids: bool = False):
         None
     """
     global tensor_cache, grid_cache, initial_data_cache, samples_manager
+    from epde.structure.domain import TrajectoriesManager
 
-    samples_manager = TrajectoriesManager()
+    samples_manager = TrajectoriesManager(vc_modes_cache=vc_modes_cache)
     tensor_cache = Cache()
     initial_data_cache = Cache()
     grid_cache = Cache() if set_grids else None
-    # Per-search state, reset with the caches it is derived from.
-    vc_modes_cache.clear()
 
 
 # def init_eq_search_operator(operator):
@@ -122,8 +116,9 @@ def delete_cache():
         if cache is not None:
             cache.initMemory()
     if globals().get('samples_manager') is not None:
-        samples_manager = TrajectoriesManager()
-    vc_modes_cache.clear()
+        samples_manager.reset()
+    else:
+        vc_modes_cache.clear()
 
 
 class TrainHistory(object):

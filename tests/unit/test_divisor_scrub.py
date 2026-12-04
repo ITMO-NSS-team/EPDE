@@ -209,7 +209,7 @@ class TestTheScrubInSimplify:
         """Both multiples of the target are dropped, and the weight vector
         loses the matching slot each time instead of drifting out of step with
         the structure."""
-        import epde.operators.common.right_part_selection as rps
+        import epde.operators.common.equation_target_selection as rps
         from epde.structure.main_structures import Term
         monkeypatch.setattr(Term, 'randomize', _no_draw)
         eq = _equation(wave_pool,

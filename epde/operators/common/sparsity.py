@@ -18,7 +18,7 @@ import epde.globals as global_var
 from epde.interface.search_config import active_config
 from epde.operators.utils.template import CompoundOperator
 from epde.structure.main_structures import Equation
-from epde.structure.evaluation_rows import slot_of, term_columns
+from epde.structure.evaluation_rows import call_with_context, fit_context_entry, resolve_context, slot_of
 from epde.operators.common.stability import (GramSetup, VaryingCoefSetup,
                                              cv_scores)  #(calculate_weights, GramSetup,
                                                                          # VaryingCoefSetup)
@@ -60,7 +60,7 @@ def _minmax_normalize_columns(features: np.ndarray) -> np.ndarray:
 
 
 def instability_scores(metric, X, y, sw, grid_shape, active_mask, n_features,
-                       *, gram_setup=None, cv_reducer=None, weights=None):
+                       *, gram_setup=None, cv_reducer=None, weights=None, context=None):
     """Per-active-COLUMN instability score for a support mask.
 
     THE SAME estimator the ``Instability`` objective uses, and the single
@@ -82,7 +82,7 @@ def instability_scores(metric, X, y, sw, grid_shape, active_mask, n_features,
     ``fit_intercept=False``: they drop the intercept they add themselves,
     which would leave the score vector one entry short.
     """
-    if metric == 'vcoef':
+    if metric in ('vcoef', 'vcoef_weak'):
         return gram_setup.score(active_mask)
     if metric == 'cv':
         return cv_reducer(weights)
@@ -91,8 +91,8 @@ def instability_scores(metric, X, y, sw, grid_shape, active_mask, n_features,
     Xa = X[:, feat_cols]
     if cols.size and cols[-1] == n_features:
         Xa = np.hstack([Xa, np.ones((X.shape[0], 1))])
-    return _KEEP_RULE_ESTIMATORS[metric](Xa, y, sw, grid_shape,
-                                         fit_intercept=False)
+    return call_with_context(_KEEP_RULE_ESTIMATORS[metric], context, Xa, y, sw,
+                             grid_shape, fit_intercept=False)
 
 
 def _tie_ranks(n_features: int, feature_labels=None) -> np.ndarray:
@@ -191,9 +191,10 @@ class PhysicsInformedLasso(BaseEstimator, RegressorMixin):
     #         cv = spread ** 2 / (center ** 2 + spread ** 2)
     #     return np.nan_to_num(cv)
 
+    @fit_context_entry
     @_loop_stats.timed('PhysicsInformedLasso.fit')
     def fit(self, X, y, sample_key=None, grid_shape=None, sample_weights=None, gram_setup=None,
-            feature_labels=None):
+            feature_labels=None, *, context=None):
         # ``feature_labels`` (one per column of ``X``, mutually comparable)
         # only breaks EXACT keep-rule score ties -- see ``_sweep_order``.
         # ``VWSRSparsity`` passes the terms' labels; without them ties go by
@@ -267,6 +268,8 @@ class PhysicsInformedLasso(BaseEstimator, RegressorMixin):
         # iteration, per trajectory, per equation, per generation.
         anchor_on_residual = objectives_cfg.anchor_on_residual
         if gram_setup is None and gram_mode is not None:
+            if gram_mode == 'vcoef_weak':
+                raise ValueError("vcoef_weak needs the integrated basis columns of the source terms.")
             if gram_mode == 'vcoef':
                 # ``sample_key`` MUST be threaded through: it selects the
                 # trajectory whose field the Taylor-microscale basis resolution
@@ -284,7 +287,7 @@ class PhysicsInformedLasso(BaseEstimator, RegressorMixin):
                 # a throwaway setup per call and so states it up front.
                 gram_setup = VaryingCoefSetup(
                     X, y, sample_weights, grid_shape,
-                    main_var=self.main_var, sample_key=sample_key)
+                    main_var=self.main_var, sample_key=sample_key, context=context)
             else:  # 'axis' backup
                 gram_setup = GramSetup(X, y, sample_weights, grid_shape)
         # ``None`` when the metric is basis-free ('chi2', 'chi2_centered',
@@ -294,7 +297,7 @@ class PhysicsInformedLasso(BaseEstimator, RegressorMixin):
         # stack is built at all.
 
         score = lambda mask, weights: self._keep_rule_scores(metric, gram_setup, weights, Xf, y, sw,
-                                                              grid_shape, mask, n_features)
+                                                              grid_shape, mask, n_features, context=context)
         return self._select(G_w, Gy_w, score, tie_ranks, total_features, gram_setup, metric,
                             anchor_on_residual)
 
@@ -491,8 +494,9 @@ class PhysicsInformedLasso(BaseEstimator, RegressorMixin):
 
         return self
 
+    @fit_context_entry
     @_loop_stats.timed('PhysicsInformedLasso.fit_joint')
-    def fit_joint(self, blocks, feature_labels=None, weighting=None):
+    def fit_joint(self, blocks, feature_labels=None, weighting=None, *, context=None):
         """Fit shared coefficients from ``(key, X, y, row_weights, grid_shape)`` blocks.
 
         Sum the weighted Gram matrices and average the column instability
@@ -502,7 +506,7 @@ class PhysicsInformedLasso(BaseEstimator, RegressorMixin):
         from epde.operators.common.multisample import fit_row_weights
         blocks = sorted(blocks, key=lambda block: (type(block[0]).__name__, repr(block[0])))
         metric = active_config().objectives.instability_metric
-        if metric in ('cv', 'vcoef'):
+        if metric in ('cv', 'vcoef', 'vcoef_weak'):
             raise ValueError(f"A joint sparse fit needs a basis-free instability metric, not {metric!r}.")
         anchor_on_residual = active_config().objectives.anchor_on_residual
         n_features = np.asarray(blocks[0][1]).shape[1]
@@ -527,7 +531,7 @@ class PhysicsInformedLasso(BaseEstimator, RegressorMixin):
             prepared.append((Xf, yf, local_sw, shape))
 
         def score(mask, _window_weights):
-            per_record = [instability_scores(metric, Xf, yf, sw, shape, mask, n_features)
+            per_record = [instability_scores(metric, Xf, yf, sw, shape, mask, n_features, context=context)
                           for Xf, yf, sw, shape in prepared]
             with np.errstate(invalid='ignore'):
                 return np.mean(np.vstack(per_record), axis=0)
@@ -536,14 +540,14 @@ class PhysicsInformedLasso(BaseEstimator, RegressorMixin):
                             total_features, None, metric, anchor_on_residual)
 
     def _keep_rule_scores(self, metric, gram_setup, weights, X, y, sw,
-                       grid_shape, active_mask, n_features):
+                       grid_shape, active_mask, n_features, *, context=None):
         """This estimator's view of :func:`instability_scores` -- the L1
         threshold's per-column scale. Kept as a method because the ``'cv'``
         branch reduces the window stack through :meth:`get_cv`, which is
         this class's own reduction."""
         return instability_scores(metric, X, y, sw, grid_shape, active_mask,
                                   n_features, gram_setup=gram_setup,
-                                  cv_reducer=self.get_cv, weights=weights)
+                                  cv_reducer=self.get_cv, weights=weights, context=context)
 
     def predict(self, X):
         return X @ self.coef_ + self.intercept_
@@ -592,8 +596,9 @@ class LASSOSparsity(CompoundOperator):
     #: ``LinRegBasedCoeffsEquation`` reads this and refits un-normalised.
     fits_physical_scale = False
 
+    @fit_context_entry
     @_loop_stats.timed('LASSOSparsity.apply')
-    def apply(self, objective : Equation, arguments : dict):
+    def apply(self, objective : Equation, arguments : dict, *, context=None):
         """
         Apply the operator, to fit the LASSO regression to the equation object to detect the 
         valueable terms. In the Equation class, a term is selected to represent the right part of
@@ -618,18 +623,21 @@ class LASSOSparsity(CompoundOperator):
                           positive=False, precompute=False, random_state=None,
                           selection='random', tol=0.0001, warm_start=False)
 
-        targets, features = objective.evaluate()
+        context = resolve_context(context)
+        targets, features = call_with_context(objective.evaluate, context)
 
         # Multisample: the legacy path fits ONE Lasso on all trajectories
         # stacked row-wise -- the same convention
         # ``LinRegBasedCoeffsEquation._legacy_evaluate_nonzero`` uses for the
         # follow-up refit, so both steps see identical row ordering.
-        keys = list(global_var.samples_manager.trajecatoryIDs)
+        manager = context.manager if context is not None else global_var.samples_manager
+        keys = list(manager.trajecatoryIDs)
         target = (np.concat([np.asarray(targets[key]).reshape(-1) for key in keys], axis=0)
                   if targets is not None else None)
         features = (np.concat([np.asarray(features[key]) for key in keys], axis=0)
                     if features is not None else None)
-        row_weights = global_var.samples_manager.row_weights(slot_of(objective), 'dm')
+        rows = context if context is not None else manager
+        row_weights = rows.row_weights(slot_of(objective, context), 'dm')
         self.g_fun_vals = np.concat(
             [np.asarray(row_weights[key]).reshape(-1) for key in keys], axis=0)
 
@@ -708,8 +716,9 @@ class VWSRSparsity(CompoundOperator):
     #: ``LinRegBasedCoeffsEquation`` promotes it instead of refitting.
     fits_physical_scale = True
 
+    @fit_context_entry
     @_loop_stats.timed('VWSRSparsity.apply')
-    def apply(self, objective : Equation, arguments : dict):
+    def apply(self, objective : Equation, arguments : dict, *, context=None):
         self_args, subop_args = self.parse_suboperator_args(arguments = arguments)
 
         estimator = PhysicsInformedLasso(main_var=objective.main_var_to_explain)
@@ -721,7 +730,11 @@ class VWSRSparsity(CompoundOperator):
         # vstack + transpose AND the windowed XTWX matmul. Everything is
         # keyed by trajectory ID: each sample owns its own Z, its own
         # super-Gram and hence its own per-target view.
+        context = resolve_context(context)
         gram_super = getattr(objective, '_gram_super', None)
+        if gram_super is not None and gram_super.get('generation') != getattr(context, 'generation', None):
+            # A recording or its measurement rows changed since the target sweep.
+            objective._gram_super = gram_super = None
         if gram_super is not None:
             Z = gram_super['Z']
             t = objective.target_idx
@@ -736,15 +749,17 @@ class VWSRSparsity(CompoundOperator):
             else:
                 gram_setups = {}      # basis-free metric: Z only
         else:
-            target, features = objective.evaluate()
+            target, features = call_with_context(objective.evaluate, context)
             gram_setups = {}
 
         assert isinstance(target, dict) and isinstance(features, dict), (
             'Unexpected behavior: target and features, obtained from obj.evaluate '
             f'have to be dicts, instead got: {type(target)} and {type(features)}.')
 
-        gfuncs = global_var.samples_manager.row_weights(slot_of(objective), 'dm')
-        grid_shapes = global_var.samples_manager.row_shapes(slot_of(objective))
+        rows = context if context is not None else global_var.samples_manager
+        slot = slot_of(objective, context)
+        gfuncs = rows.row_weights(slot, 'dm')
+        grid_shapes = rows.row_shapes(slot)
         # Both paths above lay the feature columns out as the non-target
         # terms in structure order; their labels make the keep-rule's tie
         # order independent of that (random) order.
@@ -757,8 +772,8 @@ class VWSRSparsity(CompoundOperator):
             finite = gram_super is not None or all(
                 np.all(np.isfinite(features[key])) and np.all(np.isfinite(target[key])) for key in target)
             if finite:
-                estimator.fit_joint([(key, features[key], target[key], gfuncs[key], grid_shapes[key])
-                                     for key in target], feature_labels=feature_labels)
+                blocks = [(key, features[key], target[key], gfuncs[key], grid_shapes[key]) for key in target]
+                call_with_context(estimator.fit_joint, context, blocks, feature_labels=feature_labels)
                 objective.weights_internal = np.array(estimator.full_coef_, dtype=float)
             else:
                 # Empty support rejects candidates with nonfinite token values.
@@ -773,11 +788,12 @@ class VWSRSparsity(CompoundOperator):
         sampled_vc_scores = {}
 
         for key in target.keys():
-            estimator.fit(features[key], target[key], sample_key=key,
-                          grid_shape=grid_shapes[key],
-                          sample_weights=gfuncs[key],
-                          gram_setup=gram_setups.get(key),
-                          feature_labels=feature_labels)
+            if active_config().objectives.gram_mode == 'vcoef_weak':
+                from epde.operators.common.weak_vcoef import equation_setup
+                gram_setups[key] = equation_setup(objective, key, target[key], gfuncs[key], context=context)
+            call_with_context(estimator.fit, context, features[key], target[key], sample_key=key,
+                              grid_shape=grid_shapes[key], sample_weights=gfuncs[key],
+                              gram_setup=gram_setups.get(key), feature_labels=feature_labels)
             # Copy: ``fit`` allocates a fresh ``full_coef_`` per call, but
             # taking a copy keeps that an implementation detail rather than a
             # correctness dependency.

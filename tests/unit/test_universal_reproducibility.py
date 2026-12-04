@@ -18,7 +18,7 @@ import epde
 import epde.globals as global_var
 from epde.operators.common import fill_prune as FP
 from epde.operators.common import plain_fit as PF
-from epde.operators.common import product_rule as PR
+from epde.structure.evaluation_rows import EvaluationContext
 
 
 def _search():
@@ -81,26 +81,33 @@ def test_a_second_fit_equals_a_fresh_search():
 
 
 def test_start_fit_empties_the_caches(monkeypatch):
-    for module, name, empty in ((PF, '_SIBLINGS', {}), (PF, '_PLAIN_TOKENS', {}), (FP, '_LIBRARY', {}),
-                                (FP, '_STORES', {}), (FP, '_WARNED', set()), (PR, '_GROUPS', {})):
-        monkeypatch.setattr(module, name, empty)
-    monkeypatch.setitem(PF._ORDER, 'rng', None)
-    PF._SIBLINGS['s'] = 1
-    PF._PLAIN_TOKENS['t'] = 1
-    FP._LIBRARY['l'] = 1
-    FP._STORES['g'] = 1
-    FP._WARNED.add('w')
-    PR._GROUPS['p'] = 1
+    from epde.structure.domain import TrajectoriesManager
+    monkeypatch.setattr(global_var, "samples_manager", TrajectoriesManager(), raising=False)
+    context = global_var.samples_manager.context
+    cache = context.fill_prune
+    state = context.plain_state
+    state.siblings['s'] = 1
+    state.tokens['t'] = 1
+    cache.library['l'] = 1
+    cache.stores['g'] = 1
+    cache.warned.add('w')
     PF.start_fit(3)
-    assert not (PF._SIBLINGS or PF._PLAIN_TOKENS or FP._LIBRARY or FP._STORES or FP._WARNED or PR._GROUPS)
-    assert isinstance(PF._ORDER['rng'], np.random.Generator)
+    assert not (state.siblings or state.tokens or cache.library or cache.stores or cache.warned)
+    assert isinstance(state.order_rng, np.random.Generator)
     PF.release()
-    assert PF._ORDER['rng'] is None
+    assert state.order_rng is None
 
 
 def test_a_cached_negative_verdict_raises_again(monkeypatch):
-    monkeypatch.setattr(PF, '_PLAIN_TOKENS', {})
-    monkeypatch.setattr(FP, 'library_terms', lambda pool, factors: [])
+    context = EvaluationContext(None)
+    calls = []
+
+    def library_terms(pool, factors):
+        calls.append(pool)
+        return []
+
+    monkeypatch.setattr(FP, 'library_terms', library_terms)
+
     class Pool:                         # the cache keeps a weak reference to the pool
         pass
 
@@ -108,4 +115,5 @@ def test_a_cached_negative_verdict_raises_again(monkeypatch):
                                metaparameters={'max_factors_in_term': {'value': 1}})
     for _ in range(2):
         with pytest.raises(ValueError, match="plain derivative of 'u'"):
-            PF._check_plain_tokens(equation)
+            PF._check_plain_tokens(equation, context=context)
+    assert calls == [equation.pool]

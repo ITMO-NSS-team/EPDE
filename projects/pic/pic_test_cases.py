@@ -910,13 +910,12 @@ def ac_discovery(foldername, noise_level):
 
 if __name__ == "__main__":
     import torch
-    from epde.operators.utils.default_parameter_loader import EvolutionaryParams
+    from epde.interface.search_config import active_config
     print(torch.cuda.is_available())
     # Operator = fitness.SolverBasedFitness # Replace by the developed PIC-based operator.
     # Operator = fitness.PIC
     Operator = fitness.L2LRFitness
-    params = EvolutionaryParams()
-    operator_params = params.get_default_params_for_operator('DiscrepancyBasedFitnessWithCV') #{"penalty_coeff": 0.2, "pinn_loss_mult": 1e4}
+    operator_params = active_config().evolution.operators['DiscrepancyBasedFitnessWithCV'].copy() #{"penalty_coeff": 0.2, "pinn_loss_mult": 1e4}
     print('operator_params ', operator_params)
     fit_operator = prepare_suboperators(Operator(list(operator_params.keys())), operator_params)
 

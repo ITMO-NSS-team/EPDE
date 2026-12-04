@@ -30,7 +30,7 @@ from epde.operators.common.objectives import Discrepancy, Instability
 from epde.operators.common.right_part_selection import amplification_ratio
 from epde.operators.common.sparsity import VWSRSparsity
 from epde.operators.common.coeff_calculation import LinRegBasedCoeffsEquation
-from epde.operators.utils.default_parameter_loader import EvolutionaryParams
+from epde.interface.search_config import active_config
 
 EQ_U = ("-22178.99924165544 * dv/dx0{power: 1.0} + "
         "-22155.867880447346 * du/dx0{power: 1.0} + "
@@ -61,8 +61,7 @@ def build_pool():
 
 
 def make_fit_operator():
-    params = EvolutionaryParams()
-    op_params = params.get_default_params_for_operator('SolverFreeFitness')
+    op_params = active_config().evolution.operators['SolverFreeFitness'].copy()
     d = Discrepancy('wape')
     fit_op = SolverFreeFitness(list(op_params.keys()), objectives=[d, Instability()], primary=d)
     fit_op.params = op_params

@@ -1,7 +1,9 @@
 import numpy as np
 
 import epde.globals as global_var
+from epde.operators.common.fit_rules import _rps_declined
 from epde.operators.utils.template import CompoundOperator
+from epde.optimizers.candidate_history import active_history, offer, outcome
 from epde.optimizers.single_criterion.optimizer import Population
 
 class SizeRestriction(CompoundOperator):
@@ -9,7 +11,12 @@ class SizeRestriction(CompoundOperator):
 
     def apply(self, objective: Population, arguments: dict):
         self_args, subop_args = self.parse_suboperator_args(arguments = arguments)          
-        objective.population = objective.sort()[:objective.length]
+        ordered = objective.sort()
+        objective.population = ordered[:objective.length]
+        if active_history() is not None:
+            for index, member in enumerate(ordered):
+                action = 'retained' if index < objective.length else 'removed'
+                outcome(member, action, 'singleobjective.size_restriction')
         global_var.history.add([eq.fitness_value  for eq in objective.population[0]][0])        
         return objective
 
@@ -46,18 +53,20 @@ class ResamplingRightPartSelector(CompoundOperator):
     key = 'ResamplingRightPartSelector'
 
     def apply(self, objective, arguments: dict):
-        from epde.operators.common.right_part_selection import _rps_declined
         from epde.operators.multiobjective.moeadd_specific import regenerate_degenerate_equations
         self_args, subop_args = self.parse_suboperator_args(arguments = arguments)
         selector = self.suboperators['right_part_selector']
         fitness = self.suboperators['chromosome_fitness']
+        offer(objective, 'singleobjective.right_part_selection')
         selector.apply(objective, subop_args['right_part_selector'])
         if not any(_rps_declined(eq) for eq in objective.vals):
             return
         fitness.apply(objective, subop_args['chromosome_fitness'])
-        regenerate_degenerate_equations(objective, selector, fitness,
-                                        subop_args['right_part_selector'],
-                                        subop_args['chromosome_fitness'], max_passes=0)
+        recovered = regenerate_degenerate_equations(objective, selector, fitness,
+                                                    subop_args['right_part_selector'],
+                                                    subop_args['chromosome_fitness'], max_passes=0)
+        if not recovered:
+            outcome(objective, 'declined', 'singleobjective.right_part_selection')
 
     def use_default_tags(self):
         self._tags = {'right part selection', 'chromosome level', 'contains suboperators', 'inplace'}
@@ -79,4 +88,4 @@ class FractionElitism(CompoundOperator):
     
     @property
     def operator_tags(self):
-        return {'elitism', 'population level', 'auxilary', 'no suboperators', 'standard'}        
+        return {'elitism', 'population level', 'auxilary', 'no suboperators', 'standard'}

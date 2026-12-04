@@ -76,12 +76,16 @@ def _fresh(pool):
 def _run(system, history=None, seed=0):
     np.random.seed(seed)
     with using_config(system_rps_mode='assignment'):
-        if history is None:
-            _soeq_selector().apply(system, {})
-        else:
-            with rps.system_history(history):
-                _soeq_selector().apply(system, {})
+        _soeq_selector().apply(system, {'system_history': history})
     return system
+
+
+def test_legacy_selector_imports_keep_class_identity():
+    from epde.operators.common import equation_target_selection, system_target_selection
+
+    assert rps.EqRightPartSelector is equation_target_selection.EqRightPartSelector
+    assert rps.RandomRHPSelector is equation_target_selection.RandomRHPSelector
+    assert rps.SoEqRightPartSelector is system_target_selection.SoEqRightPartSelector
 
 
 # ---------------------------------------------------------------------------
@@ -154,27 +158,57 @@ class TestTheAssignment:
         assert all(system.vals[var].metaparameters is before[var] for var in ('u', 'v'))
 
     def test_variants_already_in_history_are_skipped(self, uv_pool, monkeypatch):
+        from epde.operators.common import system_target_selection
+
         pools = []
-        original = rps._nondominated_systems
+        original = system_target_selection._nondominated_systems
 
         def spy(variants, value_attrs):
             pools.append([tuple(eq.terms_labels for eq in v) for v in variants])
             return original(variants, value_attrs)
-        monkeypatch.setattr(rps, '_nondominated_systems', spy)
+        monkeypatch.setattr(system_target_selection, '_nondominated_systems', spy)
 
         first = _run(_fresh(uv_pool), history=set()).equations_labels
         assert len(pools[-1]) > 1, 'the fixture must offer several variants'
         _run(_fresh(uv_pool), history={first})
         assert first not in pools[-1]
 
-    def test_when_everything_is_known_all_variants_compete(self, uv_pool, monkeypatch):
+    def test_nested_selection_has_its_own_history(self, uv_pool, monkeypatch):
+        from epde.operators.common import system_target_selection
+
+        known = _run(_fresh(uv_pool)).equations_labels
+        nested_selector = _soeq_selector()
+        nested_system = _fresh(uv_pool)
         pools = []
-        original = rps._nondominated_systems
+        original = system_target_selection._nondominated_systems
+
+        def spy(variants, value_attrs):
+            pools.append([tuple(eq.terms_labels for eq in v) for v in variants])
+            if len(pools) == 1:
+                nested_selector.apply(nested_system, {})
+            return original(variants, value_attrs)
+
+        monkeypatch.setattr(system_target_selection, '_nondominated_systems', spy)
+        system = _fresh(uv_pool)
+        arguments = {'system_history': {known}}
+        with using_config(system_rps_mode='assignment'):
+            _soeq_selector().apply(system, arguments)
+
+        outer, nested = pools
+        assert known not in outer
+        assert known in nested
+        assert arguments == {'system_history': {known}}
+
+    def test_when_everything_is_known_all_variants_compete(self, uv_pool, monkeypatch):
+        from epde.operators.common import system_target_selection
+
+        pools = []
+        original = system_target_selection._nondominated_systems
 
         def spy(variants, value_attrs):
             pools.append(len(variants))
             return original(variants, value_attrs)
-        monkeypatch.setattr(rps, '_nondominated_systems', spy)
+        monkeypatch.setattr(system_target_selection, '_nondominated_systems', spy)
 
         class Everything(set):
             def __contains__(self, item):
@@ -184,7 +218,9 @@ class TestTheAssignment:
         assert pools[0] == pools[1]
 
     def test_no_admissible_target_leaves_the_system_degenerate(self, uv_pool, monkeypatch):
-        monkeypatch.setattr(rps, '_ensure_own_derivative', lambda eq, max_iter=100: False)
+        from epde.operators.common import system_target_selection
+
+        monkeypatch.setattr(system_target_selection, '_ensure_own_derivative', lambda eq, max_iter=100: False)
         system = _run(_fresh(uv_pool))
         assert has_degenerate_equation(system)
         assert all(eq.right_part_selected for eq in system.vals)
@@ -201,11 +237,13 @@ class TestTheAssignment:
                        for i, term in enumerate(u_eq.structure) if i != u_eq.target_idx)
 
     def test_only_the_equations_without_variants_are_marked(self, uv_pool, monkeypatch):
-        original = rps._equation_variants
+        from epde.operators.common import system_target_selection
+
+        original = system_target_selection._equation_variants
 
         def no_v(equation, *args, **kwargs):
             return [] if equation.main_var_to_explain == 'v' else original(equation, *args, **kwargs)
-        monkeypatch.setattr(rps, '_equation_variants', no_v)
+        monkeypatch.setattr(system_target_selection, '_equation_variants', no_v)
         from epde.operators.common.objectives import LOSS_NAN_VAL
         system = _run(_fresh(uv_pool))
         assert system.vals['v'].fitness_value >= LOSS_NAN_VAL
@@ -213,28 +251,32 @@ class TestTheAssignment:
         assert system.vals['u'].weights_final_evald
 
     def test_too_many_columns_fail_loud(self, uv_pool, monkeypatch):
-        monkeypatch.setattr(rps, 'MAX_ASSIGNMENT_COLUMNS', 3)
+        from epde.operators.common import system_target_selection
+
+        monkeypatch.setattr(system_target_selection, 'MAX_ASSIGNMENT_COLUMNS', 3)
         with pytest.raises(ValueError, match='column'):
             _run(_fresh(uv_pool))
 
     def test_a_sampled_variant_set_still_obeys_the_rules(self, uv_pool, monkeypatch):
-        monkeypatch.setattr(rps, 'MAX_SYSTEM_VARIANTS', 2)
+        from epde.operators.common import system_target_selection
+
+        monkeypatch.setattr(system_target_selection, 'MAX_SYSTEM_VARIANTS', 2)
         system = _run(_fresh(uv_pool))
         assert not any(_debug_assert_rps_unique(system))
         assert not has_degenerate_equation(system)
 
     def test_the_repair_mode_does_not_read_the_history(self, uv_pool):
+        class UnreadableHistory:
+            def __contains__(self, _):
+                pytest.fail('repair selection queried the system history')
+
         def labels_and_weights(history):
             system = _fresh(uv_pool)
             np.random.seed(3)
-            if history is None:
-                _soeq_selector().apply(system, {})
-            else:
-                with rps.system_history(history):
-                    _soeq_selector().apply(system, {})
+            _soeq_selector().apply(system, {'system_history': history})
             return (system.equations_labels,
                     [np.asarray(eq.weights_final).tolist() for eq in system.vals])
-        assert labels_and_weights(None) == labels_and_weights({('anything',)})
+        assert labels_and_weights(None) == labels_and_weights(UnreadableHistory())
 
 
 # ---------------------------------------------------------------------------
@@ -249,6 +291,23 @@ def _eq(label, disc, inst):
 class TestTheDominance:
 
     ATTRS = ['fitness_value', 'coefficients_stability']
+
+    def test_scored_mean_systems_keep_record_tradeoffs_and_exact_ties(self):
+        host = SimpleNamespace(objectives=[SimpleNamespace(value_attr=a) for a in self.ATTRS])
+
+        def candidate(errors, instability):
+            eq = _eq('same terms', np.mean(errors), instability)
+            eq._record_wape = errors
+            eq._record_instability = (instability,) * len(errors)
+            return rps._Candidate.from_fit(eq, host, per_record=True)
+
+        other = candidate((0.2, 0.3), 0.4)
+        front = (candidate((0.1, 0.2), 0.1), other)
+        trade = (candidate((0.05, 0.9), 0.1), other)
+        worse_first = (candidate((0.2, 0.2), 0.1), other)
+        worse_second = (front[0], candidate((0.2, 0.3), 0.5))
+        variants = [front, trade, worse_first, worse_second, front]
+        assert rps._nondominated_systems(variants, self.ATTRS) == [0, 1, 4]
 
     def test_plain_dominance_between_different_structures(self):
         good = (_eq('a', 1.0, 1.0), _eq('x', 1.0, 1.0))
@@ -361,37 +420,26 @@ class TestTheSectorPick:
 
     ATTRS = ['fitness_value', 'coefficients_stability']
 
-    @pytest.fixture(autouse=True)
-    def _clear_sector(self):
-        rps._MATING_SECTOR['value'] = None
-        yield
-        rps._MATING_SECTOR['value'] = None
-
     def test_no_sector_yet_means_no_pick(self):
         variants = [(_eq('a', 0.1, 0.9),), (_eq('b', 0.9, 0.1),)]
         assert rps._sector_pick(variants, [0, 1], self.ATTRS) is None
 
-    def test_clearing_and_a_foreign_normalizer_mean_no_pick(self):
+    def test_a_foreign_normalizer_means_no_pick(self):
         from epde.optimizers.moeadd.moeadd import ObjFunNormalizer
         variants = [(_eq('a', 0.1, 0.9),), (_eq('b', 0.9, 0.1),)]
-        rps.set_mating_sector([1.0, 0.0], ObjFunNormalizer(np.ones(6)))   # 3-equation layout
-        assert rps._sector_pick(variants, [0, 1], self.ATTRS) is None
-        rps.set_mating_sector(None)
-        assert rps._MATING_SECTOR['value'] is None
+        sector = ([1.0, 0.0], ObjFunNormalizer(np.ones(6)), None)  # 3-equation layout
+        assert rps._sector_pick(variants, [0, 1], self.ATTRS, sector) is None
 
     def test_the_variant_along_the_direction_wins(self):
         variants = [(_eq('a', 0.1, 0.9), _eq('x', 0.1, 0.9)),
                     (_eq('b', 0.9, 0.1), _eq('y', 0.9, 0.1))]
-        rps.set_mating_sector([1.0, 0.0], None)            # along the discrepancy axis
-        assert rps._sector_pick(variants, [0, 1], self.ATTRS) == 1
-        rps.set_mating_sector([0.0, 1.0], None)            # along the instability axis
-        assert rps._sector_pick(variants, [0, 1], self.ATTRS) == 0
+        assert rps._sector_pick(variants, [0, 1], self.ATTRS, ([1.0, 0.0], None, None)) == 1
+        assert rps._sector_pick(variants, [0, 1], self.ATTRS, ([0.0, 1.0], None, None)) == 0
+        assert rps._sector_pick(variants, [0, 1], self.ATTRS) is None
 
     def test_the_served_equation_decides_under_per_equation_niching(self):
         # u favours variant 0 on the instability axis, v favours variant 1.
         variants = [(_eq('a', 0.1, 0.9), _eq('x', 0.9, 0.1)),
                     (_eq('b', 0.9, 0.1), _eq('y', 0.1, 0.9))]
-        rps.set_mating_sector([0.0, 1.0], None, focus=0)
-        assert rps._sector_pick(variants, [0, 1], self.ATTRS) == 0
-        rps.set_mating_sector([0.0, 1.0], None, focus=1)
-        assert rps._sector_pick(variants, [0, 1], self.ATTRS) == 1
+        assert rps._sector_pick(variants, [0, 1], self.ATTRS, ([0.0, 1.0], None, 0)) == 0
+        assert rps._sector_pick(variants, [0, 1], self.ATTRS, ([0.0, 1.0], None, 1)) == 1

@@ -8,7 +8,6 @@ import random
 import threading
 import warnings
 import weakref
-from collections import OrderedDict
 from functools import wraps
 
 import numpy as np
@@ -34,22 +33,13 @@ def restore_random_state(states):
 def _bindings():
     import epde.globals as g
     from epde.interface import search_config
-    from epde.operators.common import (fill_prune, invariant_terms, plain_fit, product_rule,
-                                       right_part_selection, survival, system_redundancy)
-    from epde.operators.utils.default_parameter_loader import EvolutionaryParams
     # A fresh binding for each mutable module-level run object. Initializers
     # already in EpdeSearch create the heavy objects once the run is active.
     return [
         (g, {**dict.fromkeys(('tensor_cache', 'grid_cache', 'initial_data_cache', 'samples_manager',
                               'history', 'verbose')), 'vc_modes_cache': dict,
              'control_nn': lambda: _MISSING, 'solution_guess_nn': lambda: _MISSING}),
-        (search_config, {'_ACTIVE': None}), (EvolutionaryParams, {'_container_instances': dict}),
-        (plain_fit, {'_SIBLINGS': dict, '_PLAIN_TOKENS': dict, '_ORDER': lambda: {'rng': None}}),
-        (fill_prune, {'_LIBRARY': dict, '_STORES': dict, '_WARNED': set}),
-        (product_rule, {'_GROUPS': OrderedDict}), (invariant_terms, {'_RULES': dict, '_REPORTED': set}),
-        (system_redundancy, {'_REPORTED': set}), (survival, {'_PAIRED_GRAMS': list}),
-        (right_part_selection, {'_MATING_SECTOR': lambda: {'value': None},
-                                '_SYSTEM_HISTORY': list, '_RESAMPLE_SCOPE': list}),
+        (search_config, {'_ACTIVE': None}),
     ]
 
 
@@ -62,6 +52,31 @@ class SearchRuntime:
     def remember_rng(self):
         self.rng = random_state()
         self.cuda_rng = torch.cuda.get_rng_state_all() if torch.cuda.is_initialized() else None
+
+    def in_bound_call(self):
+        # Seeing this runtime in the module globals alone does not mean the
+        # caller holds the lock. Another thread could switch it mid-fit.
+        with _lock:
+            return bool(_calls and _calls[-1] is self)
+
+    def call_legacy(self, operation, *args, **kwargs):
+        # An explicit numerical request can arrive while another search owns
+        # the procedural bindings. Restore that caller even outside a public fit.
+        with _lock:
+            if _calls and _calls[-1] is self:
+                return operation(*args, **kwargs)
+            previous = _active() if _active is not None else None
+            if previous is not None and previous is not self:
+                previous.remember_rng()
+            self.activate()
+            _calls.append(self)
+            try:
+                return operation(*args, **kwargs)
+            finally:
+                self.remember_rng()
+                _calls.pop()
+                if previous is not None:
+                    previous.activate()
 
     def activate(self):
         global _active

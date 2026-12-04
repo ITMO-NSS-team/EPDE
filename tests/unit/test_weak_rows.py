@@ -46,7 +46,7 @@ def _factor(ftype, variable, power, evaluator, deriv_code=None, dim=None, label=
     params = [float(power)] + ([float(dim)] if dim is not None else [])
     label = label or ftype
     return SimpleNamespace(ftype=ftype, variable=variable, evaluator=evaluator, deriv_code=deriv_code,
-                           is_deriv=deriv_code is not None, label=label, structural_label=(label, tuple(params)),
+                           is_deriv=deriv_code is not None, label=label, cache_label=(label, tuple(params)),
                            params_description={i: {'name': n} for i, n in enumerate(names)},
                            params=np.array(params))
 
@@ -66,7 +66,8 @@ class TestWeakTerm:
         cos = CustomEvaluator(lambda t, power: np.cos(t) ** power, ['power'], native_vectorized=True)
         trig = _factor('trigonometric', 'trigonometric', 1, cos, label='cos')
         wt, opaque = WR.weak_term(SimpleNamespace(structure=[trig]), 1)
-        assert wt.opaque == (trig.structural_label,) and opaque == {trig.structural_label: trig}
+        key = (trig.ftype, trig.cache_label)
+        assert wt.opaque == (key,) and opaque == {key: trig}
 
     def test_a_data_token_without_full_grid_values_is_refused(self):
         stored = _factor('stored', 'stored', 1, simple_function_evaluator, label='w')
@@ -76,7 +77,8 @@ class TestWeakTerm:
     def test_a_stored_token_with_full_grid_values_is_opaque(self):
         f = _factor('stored', 'stored', 1, simple_function_evaluator, label='w')
         wt, factors = WR.weak_term(SimpleNamespace(structure=[f]), 1, stored={'w'})
-        assert wt.opaque == (f.structural_label,) and factors == {f.structural_label: f}
+        key = (f.ftype, f.cache_label)
+        assert wt.opaque == (key,) and factors == {key: f}
 
 
 def _stored_pool(labels=('w',)):

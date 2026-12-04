@@ -57,14 +57,6 @@ COORD_LABELS = ('t', 'x', 'y', 'z')
 _COORD_SUFFIX = re.compile(r'^@(\d+)$')
 TRIG_LABELS = ('sin', 'cos')
 _TRIG_SUFFIX = re.compile(r'^~([-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?)@(\d+)$')
-#: Bound of the group memo (memory only: a group set is a pure function of the term set).
-_GROUPS_MAX = 500_000
-_GROUPS = OrderedDict()
-
-
-def reset() -> None:
-    """Empty the group memo: a new fit builds its own (see ``plain_fit.start_fit``)."""
-    _GROUPS.clear()
 
 
 # ------------------------------------------------------------------ keys
@@ -280,40 +272,35 @@ def groups_in(keys, trig=False) -> tuple:
     """Every group G(F, a) contained in the term set ``keys`` ('1' ignored), as a sorted tuple of
     (F, axis, ((member key, multiplicity), ...)). The candidate F's are the terms with one a-derivative (or,
     with ``trig``, one sin / cos of axis a) lowered by one order."""
-    tr = bool(trig)
-    S = frozenset(k for k in keys if k != ONE)
-    ck = (S, tr)
-    hit = _GROUPS.get(ck)
-    if hit is not None:
-        return hit
+    terms = frozenset(key for key in keys if key != ONE)
+    return _enumerate_groups(terms, trig)
+
+
+def _enumerate_groups(terms, trig):
     seen, out = set(), []
-    for T in sorted(S):
-        m = _mono_or_none(T, tr)
+    for T in sorted(terms):
+        m = _mono_or_none(T, trig)
         if m is None:
             continue
         for base in sorted(m):
-            kind = atom_kind(base, tr)
+            kind = atom_kind(base, trig)
             if kind[0] == 'deriv':
                 a = kind[2]
             elif kind[0] == 'trig':
                 a = kind[3]
             else:
                 continue
-            low = _lower(base, a, tr)
+            low = _lower(base, a, trig)
             F = _add_unit(_add_unit(m, base, -1), low, +1)
             fk = _key(F)
             if (fk, a) in seen:
                 continue
             seen.add((fk, a))
-            g = group_of(F, a, tr)
-            if g is None or not set(g) <= S:
+            g = group_of(F, a, trig)
+            if g is None or not set(g) <= terms:
                 continue
             out.append((fk, a, tuple(sorted(g.items()))))
-    res = tuple(sorted(out))
-    if len(_GROUPS) >= _GROUPS_MAX:
-        _GROUPS.popitem(last=False)
-    _GROUPS[ck] = res
-    return res
+    return tuple(sorted(out))
 
 
 def target_groups(keys, target, trig=False) -> tuple:

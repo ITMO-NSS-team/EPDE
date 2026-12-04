@@ -61,8 +61,15 @@ sharing axis names, variables, and a search configuration.
 
 Each result records the target factors, other terms and their fitted
 coefficients, the intercept, token parameters, and measurement geometry.
-Multiobjective results provide Pareto levels and per-variable fronts.
-Single-objective results provide ranked candidates.
+For multiobjective searches, ``result.front`` returns every system with a finite
+objective vector that is nondominated across all exported levels. It minimizes
+every stored objective and preserves exact ties in their original level order.
+``result.levels`` retains the optimizer's levels for diagnostics, and
+``result.variable_fronts`` contains the per-variable fronts. The exported pool
+comes from the final MOEA/D population or the NSGA-II reporting population,
+which combines its archive with final survivors. The same rule applies when
+loading previously saved results. For single-objective searches, ``result.front``
+returns the first ranked candidate.
 
 Set ``evaluation_form`` to choose how EPDE measures a candidate equation.
 The default, ``strong``, evaluates fields and derivatives at individual grid

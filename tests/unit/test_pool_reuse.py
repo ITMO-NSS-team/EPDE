@@ -22,9 +22,11 @@ import pytest
 
 import epde
 import epde.globals as global_var
+from epde.evaluators import CustomEvaluator
 from epde.interface.interface import EpdeSearch
 from epde.interface.prepared_tokens import (TrigonometricTokens, PhasedSine1DTokens, ConstantToken,
-                                            VelocityHEQTokens)
+                                            CustomTokens, VelocityHEQTokens)
+from epde.structure.main_structures import Term
 
 
 def _search(**kwargs):
@@ -237,6 +239,67 @@ class TestFamiliesChange:
         search.create_pool(data=[trajectory], additional_tokens=[self._stored(10 * np.cos(grid))],
                            max_deriv_order=(1,))
         assert np.allclose(trajectory.get(('f', (1.0,))), 10 * np.cos(grid)[trajectory._domain.g_func_mask])
+
+    def test_changing_only_the_custom_evaluator_refreshes_cached_term_values(self, monkeypatch):
+        def custom_tokens(callback):
+            evaluator = CustomEvaluator(callback, ['power'], native_vectorized=True)
+            return CustomTokens('forcing', ['forcing'], evaluator, {'power': (1, 1)}, dimensionality=0)
+
+        def forcing_values(search, trajectory):
+            factor = search.pool.create(label='forcing', power=1)[1]
+            return Term(search.pool, passed_term=[factor]).evaluate(slot='u')[trajectory.ID]
+
+        with _search(free_tensor_cache_after_fit=False) as search:
+            _no_search(search, monkeypatch)
+            trajectory = _trajectory(search, 0)
+            grid = np.linspace(0, 4 * np.pi, 120)[trajectory._domain.g_func_mask]
+            sine = custom_tokens(lambda t, power: np.sin(t) ** power)
+            cosine = custom_tokens(lambda t, power: np.cos(t) ** power)
+            search.create_pool(trajectory, additional_tokens=sine, max_deriv_order=(1,))
+            original_pool = search.pool
+            np.testing.assert_allclose(forcing_values(search, trajectory), np.sin(grid))
+
+            search.fit(trajectory, additional_tokens=sine, max_deriv_order=(1,))
+            assert search.pool is original_pool
+            search.fit(trajectory, additional_tokens=cosine, max_deriv_order=(1,))
+            assert search.pool is not original_pool
+            np.testing.assert_allclose(forcing_values(search, trajectory), np.cos(grid))
+
+    @pytest.mark.parametrize('reuse', ['automatic', 'passed_pool', 'original_data', 'new_data'])
+    def test_failed_pool_rebuild_does_not_replace_the_original_tokens(self, reuse, monkeypatch):
+        with _search(free_tensor_cache_after_fit=False) as search:
+            _no_search(search, monkeypatch)
+            trajectory = _trajectory(search, 0)
+            grid = np.linspace(0, 4 * np.pi, 120)
+            values = np.cos(grid)
+            stored = self._stored(values)
+            search.create_pool(trajectory, additional_tokens=stored, max_deriv_order=(1,))
+            original_pool = search.pool
+
+            unreachable = PhasedSine1DTokens(freq=(100.0, 200.0), freq_from_data=1)
+            with pytest.raises(ValueError, match='no spectral peak'):
+                search.create_pool(trajectory, additional_tokens=[self._stored(10 * values), unreachable],
+                                   max_deriv_order=(1,))
+
+            expected_field = trajectory.raw_field('u')
+            expected_token = values
+            if reuse == 'automatic':
+                search.fit(trajectory, additional_tokens=stored, max_deriv_order=(1,))
+            elif reuse == 'passed_pool':
+                search.fit(pool=original_pool, max_deriv_order=(1,))
+            elif reuse == 'original_data':
+                search.fit(trajectory, pool=original_pool, max_deriv_order=(1,))
+            else:
+                expected_field = expected_field + 1
+                expected_token = -values
+                replacement = epde.TrajectoryData({'t': grid}, {'u': expected_field},
+                                                   external_inputs={'f': expected_token}, trajectory_id=0)
+                search.fit(replacement, pool=original_pool, max_deriv_order=(1,))
+
+            registered, = _registered()
+            mask = registered.gFuncs('m')
+            np.testing.assert_allclose(_observed(registered), expected_field[mask])
+            np.testing.assert_allclose(registered.get(('f', (1.0,))), expected_token[mask])
 
     def test_a_status_flag_is_part_of_the_key(self):
         quiet = TrigonometricTokens(freq=(0.5, 1.5), dimensionality=0, meaningful=False)

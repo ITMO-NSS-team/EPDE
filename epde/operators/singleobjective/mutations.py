@@ -12,6 +12,7 @@ from copy import deepcopy
 from functools import partial
 from typing import Union
 
+from epde.optimizers.candidate_history import link_copy, outcome
 from epde.optimizers.moeadd.moeadd import ParetoLevels
 
 from epde.structure.main_structures import Equation, SoEq, Term
@@ -31,6 +32,7 @@ class SystemMutation(CompoundOperator):
 
         altered_objective = deepcopy(objective)
         if objective.elite == 'immutable':
+            link_copy(objective, altered_objective)
             return altered_objective
         
         eqs_keys = altered_objective.vals.equation_keys; params_keys = altered_objective.vals.params_keys
@@ -50,6 +52,7 @@ class SystemMutation(CompoundOperator):
                 altered_objective.vals.pass_parametric_gene(key = param_key, value = altered_param)
         
         altered_objective.reset_state() # Использовать ли reset_right_part
+        outcome(objective, 'removed', 'singleobjective.mutation')
         return altered_objective
 
     def use_default_tags(self):
@@ -222,9 +225,10 @@ class TermParameterMutation(CompoundOperator):
 
 # TODO: reorganize mutation and similar operators into the blocks of "common" operators.
 
-def get_multiobjective_mutation(mutation_params): # TODO: rename function calls where necessary
+def get_multiobjective_mutation(mutation_params, *, operator_defaults=None): # TODO: rename function calls where necessary
     # TODO: generalize initiation with test runs and simultaneous parameter and object initiation.
-    add_kwarg_to_operator = partial(add_base_param_to_operator, target_dict = mutation_params)    
+    add_kwarg_to_operator = partial(
+        add_base_param_to_operator, target_dict=mutation_params, operator_defaults=operator_defaults)
 
     term_mutation = TermMutation([])
 
@@ -244,9 +248,10 @@ def get_multiobjective_mutation(mutation_params): # TODO: rename function calls 
     return chromosome_mutation
 
 
-def get_singleobjective_mutation(mutation_params):
+def get_singleobjective_mutation(mutation_params, *, operator_defaults=None):
     # TODO: generalize initiation with test runs and simultaneous parameter and object initiation.
-    add_kwarg_to_operator = partial(add_base_param_to_operator, target_dict = mutation_params)    
+    add_kwarg_to_operator = partial(
+        add_base_param_to_operator, target_dict=mutation_params, operator_defaults=operator_defaults)
 
     term_mutation = TermMutation([])
 

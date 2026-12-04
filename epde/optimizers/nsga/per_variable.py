@@ -43,6 +43,7 @@ from types import SimpleNamespace
 import numpy as np
 
 from epde import _loop_stats
+from epde.optimizers.pareto import nondominated_mask
 
 #: The attribute an assembled child carries until its first mutation.
 SKIP_FIRST_MUTATION = '_skip_first_mutation'
@@ -226,13 +227,7 @@ def variable_fronts(systems) -> dict:
         result = {}
         for e,key in enumerate(keys):
             plane = values[:, e::len(keys)]
-            unique, inverse = np.unique(plane, axis=0, return_inverse=True)
-            # Lexicographic order makes any strict dominator an earlier point.
-            kept = []
-            for i, row in enumerate(unique):
-                if not kept or not np.any(np.all(unique[kept] <= row, axis=1)):
-                    kept.append(i)
-            indices = np.flatnonzero(np.isin(inverse.ravel(), kept))
+            indices = np.flatnonzero(nondominated_mask(plane))
             result[key] = [(systems[i].vals[key], tuple(plane[i])) for i in indices]
         return result
     T = plane_table(systems)
@@ -449,7 +444,6 @@ def _reorient_duplicate(A, kA, B, kB, keys, from_b):
                     term.pool = equation.pool
                 equation.reset_state(True)
                 equation._plain_genes = target_gene(equation.structure[idx])
-                child.reset_moeadd_state()
                 if observe_reorientation.get():
                     from epde.optimizers.nsga.optimizer import _fitted_identity
                     child._cross_slot_reorientation = dict(

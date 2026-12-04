@@ -31,7 +31,7 @@ The exact engine (``subset_search.ExactScreen``, ``_ENGINE = 'exact'``):
   masks are its own direct search, a target that is not its own column goes
   to the legacy screen, and without the screen the engine is never built.
 
-The dyad memo (``right_part_selection._DYAD_MEMO``, on for coupled systems): every
+The dyad memo (``system_target_selection._DYAD_MEMO``, on for coupled systems): every
 key's scores are its per-key ``dyad_subset_scores`` to round-off, a subset
 has one score whichever key asks, repeated subsets are reused, and the uv
 search keeps its choices.
@@ -43,7 +43,7 @@ from math import comb
 import numpy as np
 import pytest
 
-import epde.operators.common.right_part_selection as rps
+import epde.operators.common.system_target_selection as rps
 import epde.operators.common.subset_search as subset_search
 from epde.interface.search_config import (assignment_subset_count, check_rps_params,
                                           load_search_config, resolve_rps_params)

@@ -67,9 +67,9 @@ class TestTheEstimator:
         real = survival.dyad_t_scores
         calls = []
 
-        def capped_on_space(X_, y_, w_, shape_, fit_intercept=True):
+        def capped_on_space(X_, y_, w_, shape_, fit_intercept=True, *, context=None):
             calls.append(shape_)
-            out = np.asarray(real(X_, y_, w_, shape_, fit_intercept=fit_intercept), dtype=float)
+            out = np.asarray(real(X_, y_, w_, shape_, fit_intercept=fit_intercept, context=context), dtype=float)
             return np.full_like(out, np.finfo(float).max) if len(calls) == 2 else out
         monkeypatch.setattr(survival, 'dyad_t_scores', capped_on_space)
         assert np.all(dyad_scores(X, y, w, shape) == np.finfo(float).max)

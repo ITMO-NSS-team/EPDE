@@ -13,7 +13,7 @@ from sklearn.linear_model import LinearRegression
 import epde.globals as global_var
 from epde.operators.utils.template import CompoundOperator
 from epde.structure.main_structures import Equation
-from epde.structure.evaluation_rows import slot_of, term_columns
+from epde.structure.evaluation_rows import accepts_context, resolve_context, slot_of, term_columns
 
 
 class LinRegBasedCoeffsEquation(CompoundOperator):
@@ -52,14 +52,15 @@ class LinRegBasedCoeffsEquation(CompoundOperator):
     sparsity_fits_physical = False
 
     @staticmethod
-    def _sample_keys():
+    def _sample_keys(context=None):
         """Trajectory IDs in ONE fixed order, shared by every stacking site
         below so the row order of the features, the target and the sample
         weights cannot drift apart."""
-        return list(global_var.samples_manager.trajecatoryIDs)
+        manager = context.manager if context is not None else global_var.samples_manager
+        return list(manager.trajecatoryIDs)
 
     @classmethod
-    def _stacked_g_func(cls, slot=None):
+    def _stacked_g_func(cls, slot=None, context=None):
         """Row weights of every trajectory for equation slot ``slot``,
         concatenated in ``_sample_keys`` order to match the stacked design
         matrix: the boundary-masked ``g_func`` (strong rows) or ones (weak
@@ -69,12 +70,13 @@ class LinRegBasedCoeffsEquation(CompoundOperator):
         which is single-sample and is ``None`` outright when the caches were
         built with ``set_grids=False``.
         """
-        gfuncs = global_var.samples_manager.row_weights(slot, 'dm')
+        row_source = context if context is not None else global_var.samples_manager
+        gfuncs = row_source.row_weights(slot, 'dm')
         return np.concat([np.asarray(gfuncs[key]).reshape(-1)
-                          for key in cls._sample_keys()], axis=0)
+                          for key in cls._sample_keys(context)], axis=0)
 
     @staticmethod
-    def _legacy_evaluate_nonzero(objective: Equation):
+    def _legacy_evaluate_nonzero(objective: Equation, context=None):
         """Build target + un-normalised feature matrix from the LASSO
         survivors, independent of ``Equation.evaluate``.
 
@@ -84,16 +86,16 @@ class LinRegBasedCoeffsEquation(CompoundOperator):
         non-target slot was filtered to zero.
         """
         tgt = objective.target_idx
-        slot = slot_of(objective)
-        keys = LinRegBasedCoeffsEquation._sample_keys()
-        target: Dict[int, np.ndarray] = term_columns(objective.target, slot)
+        slot = slot_of(objective, context)
+        keys = LinRegBasedCoeffsEquation._sample_keys(context)
+        target: Dict[int, np.ndarray] = term_columns(objective.target, slot, context)
         target = np.concat([target[key] for key in keys], axis = 0)
         feats = []
         for term_idx, term in enumerate(objective.structure):
             if term_idx == tgt:
                 continue
             if objective.weights_internal[objective.weight_index(term_idx, tgt)] != 0:
-                fdict = term_columns(term, slot)
+                fdict = term_columns(term, slot, context)
                 feats.append(np.concat([fdict[key] for key in keys], axis = 0))
         if not feats:
             return target, None
@@ -103,7 +105,8 @@ class LinRegBasedCoeffsEquation(CompoundOperator):
         features = np.transpose(features)
         return target, features
 
-    def apply(self, objective : Equation, arguments : dict = None):
+    @accepts_context
+    def apply(self, objective : Equation, arguments : dict = None, *, context=None):
         """Put physical magnitudes on the support the sparsity step chose.
 
         Refits un-normalised when that support came from a rescaled fit;
@@ -121,8 +124,9 @@ class LinRegBasedCoeffsEquation(CompoundOperator):
             objective.weights_final_evald = True
             return
 
-        target, features = self._legacy_evaluate_nonzero(objective)
-        self.g_fun_vals = self._stacked_g_func(slot_of(objective))
+        context = resolve_context(context)
+        target, features = self._legacy_evaluate_nonzero(objective, context)
+        self.g_fun_vals = self._stacked_g_func(slot_of(objective, context), context)
 
         # THE INTERCEPT RULE. ``weights_internal[-1]`` is the sparsity step's
         # SUPPORT decision for the free coefficient; when LASSO regularized it

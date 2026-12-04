@@ -14,6 +14,7 @@ from abc import ABC, abstractmethod
 from typing import Callable, Union, List, Dict, Hashable
 
 import epde.globals as global_var
+from epde.structure.evaluation_rows import accepts_context, call_with_context, resolve_context
 from epde.supplementary import factor_params_to_str
 
 class EvaluatorTemplate(ABC):
@@ -53,15 +54,20 @@ class CustomEvaluator(EvaluatorTemplate):
         self.eval_fun_params_labels = eval_fun_params_labels
         self.native_vectorized = native_vectorized
 
+    @accepts_context
     def __call__(self, factor, func_args: Dict[int, List[np.ndarray]] = None,
-                 **kwargs) -> Dict[int, np.ndarray]:
+                 *, context=None, **kwargs) -> Dict[int, np.ndarray]:
         """The factor's values on each trajectory's interior box, flattened: :meth:`full_grid` under the
         boundary mask."""
-        values = self.full_grid(factor, func_args)
-        gfunc_masks = global_var.samples_manager.gFunc('m')
+        context = resolve_context(context)
+        values = call_with_context(self.full_grid, context, factor, func_args)
+        manager = context.manager if context is not None else global_var.samples_manager
+        gfunc_masks = manager.gFunc('m')
         return {sample_ID: value[gfunc_masks[sample_ID]].reshape(-1) for sample_ID, value in values.items()}
 
-    def full_grid(self, factor, func_args: Dict[int, List[np.ndarray]] = None) -> Dict[int, np.ndarray]:
+    @accepts_context
+    def full_grid(self, factor, func_args: Dict[int, List[np.ndarray]] = None,
+                  *, context=None) -> Dict[int, np.ndarray]:
         """The factor's values on EVERY point of each trajectory's grid, grid-shaped (no boundary mask).
         Default arguments are the trajectories' full coordinate grids. The weak rows
         (``domain.evaluation_form='weak'``) integrate these values over their windows."""
@@ -86,8 +92,10 @@ class CustomEvaluator(EvaluatorTemplate):
                 if param_descr['name'] == key:
                     eval_fun_kwargs[key] = factor.params[param_idx]
 
+        context = resolve_context(context)
         if func_args is None or all([all([grid_like is None for grid_like in sample]) for sample in func_args.values()]):
-            func_args : Dict[int, List[np.ndarray]] = global_var.samples_manager.grids() # factor.grids
+            manager = context.manager if context is not None else global_var.samples_manager
+            func_args = manager.grids()
         else:
             assert isinstance(func_args, dict), \
                 f'Arg. func_args for CustomEvaluator must be None or DICT of lists of np.ndarrays, got {type(func_args)}.'
@@ -96,26 +104,21 @@ class CustomEvaluator(EvaluatorTemplate):
             assert all([all([(isinstance(arr, np.ndarray) or arr is None) for arr in func_arg]) for func_arg in func_args.values()]), \
                 f'Arg. func_args for CustomEvaluator must be None or dict of lists of NP.NDARRAYS, got {func_args}.'
 
-        if self.native_vectorized:
-            # Fast path: call funcs once with the full grid arrays. The
-            # built-in numpy evaluators (trig, sign, grid, inverse,
-            # const, velocity) all return an array of shape
-            # ``func_args[0].shape``. This skips an N-element
-            # ``np.vectorize`` loop that on Wave (65k samples)
-            # dominated evaluator self-time at ~35 s per run.
-            values = {sample_ID: funcs(*func_arg, **eval_fun_kwargs)
-                      for sample_ID, func_arg in func_args.items()}
-            return values
-        else:
-            # Use the supplied coordinates so a reused sample ID can have a new grid.
-            grid_function = np.vectorize(lambda *args: funcs(*args, **eval_fun_kwargs))
-            return {sample_ID: grid_function(*func_arg)
+        def evaluate_grid(*args):
+            return funcs(*args, **eval_fun_kwargs)
+
+        # Built-in NumPy evaluators can consume the entire grid at once.
+        grid_function = evaluate_grid if self.native_vectorized else np.vectorize(evaluate_grid)
+        if context is not None and getattr(funcs, '__module__', None) != __name__:
+            return {sample_ID: context.call_legacy(grid_function, *func_arg)
                     for sample_ID, func_arg in func_args.items()}
+        return {sample_ID: grid_function(*func_arg) for sample_ID, func_arg in func_args.items()}
 
 
 
+@accepts_context
 def simple_function_evaluator(factor, grids: Union[Dict[Hashable, List[np.ndarray]], List[np.ndarray]] = None,
-                              **kwargs) -> Dict[Hashable, np.ndarray]:
+                              *, context=None, **kwargs) -> Dict[Hashable, np.ndarray]:
     """Read a field from each trajectory's cache, or predict it on explicit grids."""
     power_idx = next(i for i, desc in factor.params_description.items() if desc['name'] == 'power')
     power = factor.params[power_idx]
@@ -131,12 +134,15 @@ def simple_function_evaluator(factor, grids: Union[Dict[Hashable, List[np.ndarra
         if all(axis is not None for axes in requested.values() for axis in axes):
             if any(not isinstance(axis, np.ndarray) for axes in requested.values() for axis in axes):
                 raise TypeError('Each coordinate must be a NumPy array')
-            return {key: factor.predict_with_ann(axes) ** power for key, axes in requested.items()}
+            return {key: call_with_context(factor.predict_with_ann, context, axes) ** power
+                    for key, axes in requested.items()}
 
+    context = resolve_context(context)
+    manager = context.manager if context is not None else global_var.samples_manager
     if power == 1:
-        return global_var.samples_manager.get(factor.structural_label)
+        return manager.get(factor.cache_label)
     label = factor_params_to_str(factor, set_default_power=True, power_idx=power_idx)
-    return {key: value ** power for key, value in global_var.samples_manager.get(label).items()}
+    return {key: value ** power for key, value in manager.get(label).items()}
 
 
 sign_eval_fun_np = lambda *args, **kwargs: np.sign(args[0]) # If dim argument is needed here: int(kwargs['dim'])

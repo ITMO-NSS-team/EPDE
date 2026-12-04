@@ -24,28 +24,31 @@ from typing import List, Optional
 import numpy as np
 
 import epde.globals as global_var
+from epde.structure.evaluation_rows import accepts_context, resolve_context
 
 #: Random points: at least this many, and four per basis column.
 _MIN_POINTS = 64
 #: The draws are the module's own, so the test leaves the search's random stream untouched.
 _SEED = 20261022
 
-_REPORTED = set()      # the reasons the test was found off for since the last reset
+_REPORTED = set()  # Standalone procedural calls without a search context.
 
 _NO_RANGES = 'the data have no registered axis ranges.'
 _NOT_DIFFERENTIATED = ('a token of the system is of a kind the test does not differentiate (it differentiates '
                        'fields, their derivatives, grid tokens and sin / cos).')
 
 
-def reset() -> None:
+def reset(*, context=None) -> None:
     """Forget the reasons already reported, so that the next fit reports them again."""
-    _REPORTED.clear()
+    context = resolve_context(context)
+    (_REPORTED if context is None else context.redundancy_warnings).clear()
 
 
-def _off(reason: str) -> list:
+def _off(reason: str, context) -> list:
     """[], the test's result when it cannot run; the reason is warned of once until :func:`reset`."""
-    if reason not in _REPORTED:
-        _REPORTED.add(reason)
+    reported = _REPORTED if context is None else context.redundancy_warnings
+    if reason not in reported:
+        reported.add(reason)
         warnings.warn('The test for an equation that follows from the other equations of its system is off: '
                       + reason, global_var.EPDEUsageWarning, stacklevel=3)
     return []
@@ -185,14 +188,15 @@ def _residual(equation, jet: _Jet, ndim: int):
     return value - weights[-1], grads
 
 
-def _axis_ranges() -> Optional[list]:
+def _axis_ranges(context=None) -> Optional[list]:
     """(min, max) of every axis over the registered trajectories' inner grids: the samples
     manager's memoised ``TrajectoriesManager.axis_ranges``."""
-    manager = getattr(global_var, 'samples_manager', None)
+    manager = context.manager if context is not None else getattr(global_var, 'samples_manager', None)
     return manager.axis_ranges() if hasattr(manager, 'axis_ranges') else None
 
 
-def redundant_equations(equations: list, ranges: list = None, order: list = None) -> List[int]:
+@accepts_context
+def redundant_equations(equations: list, ranges: list = None, order: list = None, *, context=None) -> List[int]:
     """Positions of the fitted ``equations`` (one system) that follow from the others, tested in order:
     an equation found to follow is left out of the others for the ones after it, so a relation stated
     twice loses one statement. [] for one equation, or (with a warning, see the module docstring) when the
@@ -206,9 +210,10 @@ def redundant_equations(equations: list, ranges: list = None, order: list = None
     from epde.interface import search_config
     if len(equations) < 2:
         return []
-    ranges = ranges if ranges is not None else _axis_ranges()
+    context = resolve_context(context)
+    ranges = ranges if ranges is not None else _axis_ranges(context)
     if not ranges:
-        return _off(_NO_RANGES)
+        return _off(_NO_RANGES, context)
     ndim = len(ranges)
     fields = sorted({eq.main_var_to_explain for eq in equations})
     rng = np.random.default_rng(_SEED)
@@ -219,7 +224,7 @@ def redundant_equations(equations: list, ranges: list = None, order: list = None
     jet = _Jet(n, ranges, rng)
     residuals = [_residual(eq, jet, ndim) for eq in equations]
     if any(r is None for r in residuals):
-        return _off(_NOT_DIFFERENTIATED)
+        return _off(_NOT_DIFFERENTIATED, context)
 
     def tested(sequence) -> list:
         redundant = []

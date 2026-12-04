@@ -20,7 +20,7 @@ from types import SimpleNamespace
 
 import pytest
 
-import epde.operators.common.right_part_selection as rps
+import epde.operators.common.system_target_selection as rps
 from epde.operators.common.right_part_selection import _carries_target_of
 from epde.operators.multiobjective.moeadd_specific import _debug_assert_rps_unique
 

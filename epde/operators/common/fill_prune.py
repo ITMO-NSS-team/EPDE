@@ -52,8 +52,9 @@ from copy import deepcopy
 import numpy as np
 
 import epde.globals as global_var
+from epde.operators.common.fit_rules import _related_to_target
 from epde import _loop_stats
-from epde.structure.evaluation_rows import current_rows, term_columns
+from epde.structure.evaluation_rows import fit_context_entry, resolve_context, term_columns, term_value_key
 
 #: In-memory cache bounds (memory only: an evicted entry is recomputed identically).
 CAND_MAX = 4096
@@ -75,32 +76,31 @@ _FALLBACK_TEXTS = {
     'beam_linalg': 'the least-squares beam met a singular or non-finite system',
 }
 
-_LIBRARY = {}          # (id(pool), repr(cfg)) -> (pool, [Term]); one entry
-_STORES = {}           # slot (None for strong rows) -> Gram store
-_WARNED = set()
+def checkpoint_state(context):
+    cache = context.fill_prune
+    generation = context.generation
+    stores = {key: store for key, store in cache.stores.items() if store['skey'][0] == generation}
+    return dict(stores=stores, warnings=cache.warned, libraries=[
+        (pool, key[1], terms) for key, (pool, terms) in cache.library.items()])
 
 
-def checkpoint_state():
-    return dict(stores=_STORES, warnings=_WARNED, libraries=[
-        (pool, key[1], terms) for key, (pool, terms) in _LIBRARY.items()])
-
-
-def restore_checkpoint_state(state):
-    reset()
-    _WARNED.update(state['warnings'])
+def restore_checkpoint_state(state, context):
+    cache = context.fill_prune
+    cache.clear()
+    cache.warned.update(state['warnings'])
     for pool, setting, terms in state['libraries']:
-        _LIBRARY[id(pool), setting] = (pool, terms)
+        cache.library[id(pool), setting] = (pool, terms)
     for key, store in state['stores'].items():
         _, keys, _, *settings = store['skey']
-        store['skey'] = (id(global_var.samples_manager), keys, tuple(map(id, store['families'])), *settings)
-        _STORES[key] = store
+        store['skey'] = (context.generation, keys,
+                         tuple(map(id, store['families'])), *settings)
+        cache.stores[key] = store
 
 
-def reset() -> None:
-    """Empty the library, the Gram stores and the warned set: a new fit builds its own (see ``plain_fit.start_fit``)."""
-    _LIBRARY.clear()
-    _STORES.clear()
-    _WARNED.clear()
+def reset(context=None) -> None:
+    context = resolve_context(context)
+    if context is not None:
+        context.fill_prune.clear()
 
 
 class _Fallback(Exception):
@@ -239,17 +239,22 @@ def _enumerate(pool, cfg, frequency_grids=None) -> dict:
     return terms
 
 
-def library_terms(pool, max_factors=None) -> list:
+@fit_context_entry
+def library_terms(pool, max_factors=None, *, context=None) -> list:
     """Every term of ``pool`` with discrete parameters, as Terms in enumeration order (families with a
     continuous ungridded parameter are left out). Kept for the last (pool, factors setting)."""
     cfg = _factors_cfg(max_factors)
     key = (id(pool), repr(cfg))
-    hit = _LIBRARY.get(key)
+    context = resolve_context(context)
+    if context is None:
+        return list(_enumerate(pool, cfg).values())
+    cache = context.fill_prune
+    hit = cache.library.get(key)
     if hit is not None and hit[0] is pool:
         return list(hit[1])
     out = list(_enumerate(pool, cfg).values())
-    _LIBRARY.clear()
-    _LIBRARY[key] = (pool, out)
+    cache.library.clear()
+    cache.library[key] = (pool, out)
     return list(out)
 
 
@@ -427,34 +432,36 @@ def _free_ram_bytes():
         return None
 
 
-def _warn_once(what, message) -> None:
-    if what not in _WARNED:
-        _WARNED.add(what)
+def _warn_once(context, what, message) -> None:
+    if context is None or what not in context.fill_prune.warned:
+        if context is not None:
+            context.fill_prune.warned.add(what)
         warnings.warn(message, global_var.EPDEUsageWarning, stacklevel=3)
 
 
-def _trajectory_keys():
-    manager = global_var.samples_manager
-    rows = current_rows()
+def _trajectory_keys(context=None):
+    context = resolve_context(context)
+    manager = context.manager
+    rows = context.rows
     keys = list(rows.keys) if rows is not None else list(manager.inner_shapes.keys())
     from epde.operators.common.multisample import joint_enabled
     if joint_enabled(len(keys)):
         return tuple(keys)
     if len(keys) != 1:
-        _warn_once('trajectories', 'plain mode fill_probability: the fill-and-prune move handles one trajectory; '
+        _warn_once(context, 'trajectories', 'plain mode fill_probability: the fill-and-prune move handles one trajectory; '
                                    'with %d it is skipped (the drawn move runs).' % len(keys))
         raise _Fallback('trajectories')
     return tuple(keys)
 
 
-def _column(term, keys, slot):
+def _column(term, keys, slot, context):
     """``term``'s column on the evaluation rows (weak rows: those of ``slot``)."""
     if slot is not None:
-        values = term_columns(term, slot)
+        values = term_columns(term, slot, context)
     else:
         from epde.structure.structure_template import ComplexStructure
-        manager = global_var.samples_manager
-        if term.saved[False] or (term.factors_labels, False) in manager:
+        manager = context.manager
+        if (term_value_key(term), False) in manager:
             values = term.evaluate()
         else:
             values = ComplexStructure.evaluate(term)
@@ -462,24 +469,27 @@ def _column(term, keys, slot):
     return columns[0] if len(columns) == 1 else np.concatenate(columns)
 
 
-def gram_store(equation, keys, sw, slot, target=None) -> dict:
+@fit_context_entry
+def gram_store(equation, keys, sw, slot, target=None, *, context=None) -> dict:
     """The Gram store of ``slot`` (None: strong rows, one store), built at its first use in a fit and rebuilt
     only when the samples manager, the trajectory, the token families or the factors setting change."""
     from epde.interface.search_config import active_config
+    context = resolve_context(context)
+    cache = context.fill_prune
     families = list(equation.pool.families)
     if not isinstance(keys, tuple):
         keys = (keys,)
     cfg = active_config().objectives
-    skey = (id(global_var.samples_manager), keys, tuple(id(f) for f in families),
+    skey = (context.generation, keys, tuple(id(f) for f in families),
             repr(factors_setting(equation)), slot, cfg.multisample_mode, cfg.multisample_weighting)
-    rows = current_rows()
+    rows = context.rows
     fitted = target is not None and getattr(rows, 'fit_frequencies', False)
-    store_key = (slot, target.factors_labels) if fitted else slot
-    gs = _STORES.get(store_key)
+    store_key = (slot, term_value_key(target)) if fitted else slot
+    gs = cache.stores.get(store_key)
     if gs is not None and gs['skey'] == skey and all(a is b for a, b in zip(gs['families'], families)):
         return gs
-    for other in [s for s, g in _STORES.items() if s == store_key or g['skey'][0] != skey[0]]:
-        del _STORES[other]
+    for other in [s for s, g in cache.stores.items() if s == store_key or g['skey'][0] != skey[0]]:
+        del cache.stores[other]
     if fitted:
         from epde.operators.common.frequency_fit import row_residual_modes
         residuals = rows.columns(target, slot)
@@ -496,19 +506,19 @@ def gram_store(equation, keys, sw, slot, target=None) -> dict:
             grids[d] = np.unique([subcycle, *peaks])
         lib = list(_enumerate(equation.pool, _factors_cfg(factors_setting(equation)), grids).values())
     else:
-        lib = library_terms(equation.pool, factors_setting(equation))
+        lib = library_terms(equation.pool, factors_setting(equation), context=context)
     if getattr(rows, 'form', None) == 'forward':
         lib = [term for term in lib if rows.is_predictor(term) or rows.is_target(term, slot)]
     n, M = sw.size, len(lib)
     free = _free_ram_bytes()
     if free is not None and free < n * M * 8 + M * M * 16 + MIN_FREE_BYTES:
-        _warn_once(('memory', slot), 'plain mode fill_probability: the Gram of %d rows x %d library terms does '
+        _warn_once(context, ('memory', slot), 'plain mode fill_probability: the Gram of %d rows x %d library terms does '
                                      'not fit in free memory; the fill-and-prune move is skipped.' % (n, M))
         raise _Fallback('memory')
     ok = np.ones(M, dtype=bool)
     L = np.empty((n, M), order='F')
     for i, term in enumerate(lib):
-        col = _column(term, keys, slot)
+        col = _column(term, keys, slot, context)
         if col.size != n:
             raise RuntimeError('fill_prune: the column of %s has %d rows, the weights %d' % (term.name, col.size, n))
         if not np.all(np.isfinite(col)):
@@ -530,14 +540,16 @@ def gram_store(equation, keys, sw, slot, target=None) -> dict:
     Gn[:, ~ok] = 0.0
     np.fill_diagonal(Gn, 1.0)
     labels = tuple(t.factors_labels for t in lib)
-    gs = dict(skey=skey, families=families, lib=lib, labels=labels, index={lab: i for i, lab in enumerate(labels)},
+    # The library enumerates commutative products. Its target column must
+    # match every factor and parameter even when candidate labels share a bucket.
+    index = {tuple(sorted(term_value_key(term))): i for i, term in enumerate(lib)}
+    gs = dict(skey=skey, families=families, lib=lib, labels=labels, index=index,
               Gn=Gn, ok=ok, related={}, cand=OrderedDict(), beams=OrderedDict())
-    _STORES[store_key] = gs
+    cache.stores[store_key] = gs
     return gs
 
 
 def _related_mask(gs, target) -> np.ndarray:
-    from epde.operators.common.right_part_selection import _related_to_target
     lab = target.factors_labels
     mask = gs['related'].get(lab)
     if mask is None:
@@ -650,7 +662,7 @@ def _install(equation, target, lib_terms) -> None:
         raise RuntimeError('fill_prune install: %s' % '; '.join(problems))
 
 
-def _attempt(equation, target, features, system, params) -> None:
+def _attempt(equation, target, features, system, params, context) -> None:
     from epde.interface.search_config import active_config, plain_kept_terms_cap
     if target is None:
         raise _Fallback('no_gene_target')
@@ -660,23 +672,19 @@ def _attempt(equation, target, features, system, params) -> None:
     partner_labels = frozenset(partner_targets(system, var))
     if target.factors_labels in partner_labels:
         raise _Fallback('target_conflict')
-    keys = _trajectory_keys()
-    if current_rows() is not None:
-        slot = var
-        row_weights = global_var.samples_manager.row_weights(slot, 'dm')
-    else:
-        slot = None
-        row_weights = global_var.samples_manager.gFunc('dm')
+    keys = _trajectory_keys(context)
+    slot = var if context.rows is not None else None
+    row_weights = context.row_weights(slot, 'dm')
     if len(keys) > 1:
         from epde.operators.common.multisample import fit_row_weights
         sw = np.concatenate([fit_row_weights(row_weights[key]) for key in keys])
     else:
         sw = np.asarray(row_weights[keys[0]], dtype=float).reshape(-1)
-    if getattr(current_rows(), 'fit_frequencies', False):
-        gs = gram_store(equation, keys, sw, slot, target)
+    if getattr(context.rows, 'fit_frequencies', False):
+        gs = gram_store(equation, keys, sw, slot, target, context=context)
     else:
-        gs = gram_store(equation, keys, sw, slot)
-    t = gs['index'].get(target.factors_labels)
+        gs = gram_store(equation, keys, sw, slot, context=context)
+    t = gs['index'].get(tuple(sorted(term_value_key(target))))
     if t is None:
         raise _Fallback('target_not_in_library')
     if not gs['ok'][t]:
@@ -708,19 +716,21 @@ def _attempt(equation, target, features, system, params) -> None:
     _install(equation, target, [gs['lib'][i] for i in lib_idx])
 
 
-def fill(equation, target, features, system, params) -> bool:
+@fit_context_entry
+def fill(equation, target, features, system, params, *, context=None) -> bool:
     """The fill-and-prune move on ``equation`` with probability ``params['fill_probability']``: True when a
     new structure was installed (module docstring), False when the drawn move should run."""
     p = params['fill_probability']
     if p <= 0 or np.random.random() >= p:
         return False
+    context = resolve_context(context)
     try:
-        _attempt(equation, target, features, system, params)
+        _attempt(equation, target, features, system, params, context)
     except _Fallback as exc:
         reason = str(exc)
         _loop_stats.record('PlainMutation.fill_fallback.' + reason, 1, 1)
         if reason in _FALLBACK_TEXTS:
-            _warn_once(('fallback', equation.main_var_to_explain, reason),
+            _warn_once(context, ('fallback', equation.main_var_to_explain, reason),
                        'plain mode fill_probability: the fill-and-prune move is skipped for %r (the drawn move '
                        'runs instead): %s.' % (equation.main_var_to_explain, _FALLBACK_TEXTS[reason]))
         return False

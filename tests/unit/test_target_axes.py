@@ -22,11 +22,10 @@ import epde
 import epde.globals as global_var
 from epde.interface.search_config import (active_config, collect_overrides, load_search_config,
                                           set_active_config, target_axes_of)
-from epde.operators.common import fill_prune as FP
 from epde.operators.common import plain_fit as PF
-from epde.operators.common import product_rule as PR
 from epde.operators.common import system_redundancy as SR
 from epde.preprocessing import weak_form as WF
+from epde.structure.evaluation_rows import EvaluationContext
 from epde.structure.weak_rows import build_weak_rows
 
 DT, DX, DXX = 'du/dx0{power: 1.0}', 'du/dx1{power: 1.0}', 'd^2u/dx1^2{power: 1.0}'
@@ -106,14 +105,8 @@ def _along(term, axes):
 
 
 @pytest.fixture(autouse=True)
-def _plain_state(monkeypatch):
-    """Every cache plain mode keeps between calls starts empty and is put back after the test."""
-    for module, name, empty in ((PF, '_SIBLINGS', {}), (PF, '_PLAIN_TOKENS', {}), (FP, '_LIBRARY', {}),
-                                (FP, '_STORES', {}), (FP, '_WARNED', set()), (PR, '_GROUPS', {}),
-                                (SR, '_REPORTED', set())):
-        monkeypatch.setattr(module, name, type(empty)())
-    monkeypatch.setitem(PF._ORDER, 'rng', None)
-    yield
+def _redundancy_reports(monkeypatch):
+    monkeypatch.setattr(SR, '_REPORTED', set())
 
 
 @pytest.fixture(scope='module')
@@ -177,6 +170,10 @@ class TestConfig:
 
 class TestTargetTest:
 
+    @pytest.fixture
+    def context(self):
+        return EvaluationContext(None)
+
     def test_only_time_derivatives_are_candidates(self, pool):
         eq = _equation(pool, f'0.5 * {DX} + 0.3 * {DXX} + 0.0 = {DT}', [0.5, 0.3, 0.0])
         dx, dxx, dt = eq.structure
@@ -196,22 +193,22 @@ class TestTargetTest:
         assert all(PF.is_plain_term(term, 'u') and not _along(term, (0,)) for term in eq.structure)
         return eq
 
-    def test_the_repair_brings_a_time_derivative(self, pool):
+    def test_the_repair_brings_a_time_derivative(self, pool, context):
         eq = self._spatial_only(pool)
         with _active(_config(**UNIVERSAL, system_rps_params=TIME_ONLY)):
             np.random.seed(0)
-            assert PF._ensure_target(eq, plain=True)
+            assert PF._ensure_target(eq, plain=True, context=context)
             assert any(_along(term, (0,)) for term in eq.structure)
             assert PF.own_derivative_terms(eq) and all(_along(t, (0,)) for t in PF.own_derivative_terms(eq))
 
-    def test_without_axes_a_spatial_plain_term_is_enough(self, pool):
+    def test_without_axes_a_spatial_plain_term_is_enough(self, pool, context):
         eq = self._spatial_only(pool)
         before = list(eq.structure)
         with _active(_config(**UNIVERSAL)):
-            assert PF._ensure_target(eq, plain=True)
+            assert PF._ensure_target(eq, plain=True, context=context)
         assert all(a is b for a, b in zip(eq.structure, before)) and len(eq.structure) == len(before)
 
-    def test_a_failed_repair_rolls_the_structure_back(self, pool, monkeypatch):
+    def test_a_failed_repair_rolls_the_structure_back(self, pool, monkeypatch, context):
         eq = self._spatial_only(pool)
         calls = []
 
@@ -221,28 +218,28 @@ class TestTargetTest:
         monkeypatch.setattr(type(eq), 'restore_property', no_time_term)
         before = list(eq.structure)
         with _active(_config(**UNIVERSAL, system_rps_params=TIME_ONLY)):
-            assert PF._ensure_target(eq, plain=True) is False
+            assert PF._ensure_target(eq, plain=True, context=context) is False
         assert len(calls) == PF.ENSURE_MAX_ITER and all(calls)
         assert len(eq.structure) == len(before)
         assert all(a is b for a, b in zip(eq.structure, before))
 
-    def test_the_pool_check_names_target_axes(self, pool):
+    def test_the_pool_check_names_target_axes(self, pool, context):
         eq = _equation(pool, f'0.5 * {DX} + 0.0 = {DT}', [0.5, 0.0])
         with pytest.raises(ValueError, match=r"target_axes.*'u'.*\[5\]"):
-            PF._check_plain_tokens(eq, frozenset({5}))
+            PF._check_plain_tokens(eq, frozenset({5}), context=context)
 
-    def test_the_verdict_is_kept_per_axes(self, pool):
+    def test_the_verdict_is_kept_per_axes(self, pool, context):
         eq = _equation(pool, f'0.5 * {DX} + 0.0 = {DT}', [0.5, 0.0])
         for _ in range(2):
             with pytest.raises(ValueError, match='target_axes'):
-                PF._check_plain_tokens(eq, frozenset({5}))
-            PF._check_plain_tokens(eq, frozenset({0}))
-            PF._check_plain_tokens(eq, frozenset({1}))
-            PF._check_plain_tokens(eq)
-        verdicts = {key[2]: entry[1] for key, entry in PF._PLAIN_TOKENS.items()}
+                PF._check_plain_tokens(eq, frozenset({5}), context=context)
+            PF._check_plain_tokens(eq, frozenset({0}), context=context)
+            PF._check_plain_tokens(eq, frozenset({1}), context=context)
+            PF._check_plain_tokens(eq, context=context)
+        verdicts = {key[2]: entry[1] for key, entry in context.plain_state.tokens.items()}
         assert verdicts == {frozenset({5}): False, frozenset({0}): True, frozenset({1}): True, None: True}
 
-    def test_no_time_derivative_in_the_pool_is_refused(self):
+    def test_no_time_derivative_in_the_pool_is_refused(self, context):
         previous = active_config()
         try:
             no_time = _create_pool(_pool_search(), max_deriv_order=(0, 2))
@@ -251,11 +248,11 @@ class TestTargetTest:
             set_active_config(previous)
         eq = _equation(no_time, f'0.5 * {DX} + 0.0 = {DXX}', [0.5, 0.0])
         with pytest.raises(ValueError, match=r"target_axes.*\[0\]"):
-            PF._check_plain_tokens(eq, frozenset({0}))
-        PF._check_plain_tokens(eq, frozenset({1}))
+            PF._check_plain_tokens(eq, frozenset({0}), context=context)
+        PF._check_plain_tokens(eq, frozenset({1}), context=context)
         with _active(_config(**UNIVERSAL, system_rps_params=TIME_ONLY)):
             with pytest.raises(ValueError, match='target_axes'):
-                PF._ensure_target(eq, plain=True)
+                PF._ensure_target(eq, plain=True, context=context)
 
 
 # ---------------------------------------------------------------------------

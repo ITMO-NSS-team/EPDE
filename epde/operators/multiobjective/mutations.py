@@ -21,6 +21,7 @@ from functools import partial
 from typing import Union
 
 from epde.optimizers.moeadd.moeadd import ParetoLevels
+from epde.structure.evaluation_rows import term_value_key
 
 from epde.structure.main_structures import Equation, SoEq, Term
 from epde.structure.structure_template import check_uniqueness
@@ -112,12 +113,10 @@ class EquationMutation(CompoundOperator):
         # (was ~5ms per call, ~5000 calls per lv_new rep).
         equation = objective
 
-        # Snapshot the term-set fingerprint before mutation; reset_state runs
-        # below only if the SET changes, so an untouched equation keeps its
-        # right part and skips the term-sweep. Set granularity is sound (the
-        # fit depends only on the term set); the one same-set/different-order
-        # case (drop then re-add the same signature) is blocked by dropped_sigs.
+        # Structural labels govern allowed moves. Exact, position-indexed
+        # columns determine whether the old regression and scores still apply.
         structure_before = equation.terms_labels
+        columns_before = tuple(map(term_value_key, equation.structure))
 
         # Per-term Bernoulli term-replace via the ``mutation`` sub-operator
         # (TermMutation), governed by ``r_mutation``. Without it, mature
@@ -143,9 +142,7 @@ class EquationMutation(CompoundOperator):
                            replace_attempts, mutable_count)
 
         # Signatures dropped by the replace step. The add step below must not
-        # re-add them: that is the only way to restore the original set while
-        # permuting structure order (desyncing the position-indexed weights),
-        # so forbidding it keeps the set-based change detection complete.
+        # re-add them within the same mutation.
         dropped_sigs = structure_before - equation.terms_labels
 
         # Probabilistic term-add: each of the ``n_added_terms`` slots fires a
@@ -167,9 +164,7 @@ class EquationMutation(CompoundOperator):
 
         assert len(equation.terms_labels) == len(equation.structure)
 
-        # Reset RPS state iff the term set actually changed; a no-op mutation
-        # leaves the equation's right-part selection intact (not re-swept).
-        if equation.terms_labels != structure_before:
+        if tuple(map(term_value_key, equation.structure)) != columns_before:
             equation.reset_state(reset_right_part=True)
 
         return equation
@@ -370,8 +365,9 @@ class TermParameterMutation(CompoundOperator):
         self._tags = {'mutation', 'term level', 'exploitation', 'no suboperators'}
 
 
-def get_basic_mutation(mutation_params):
-    add_kwarg_to_operator = partial(add_base_param_to_operator, target_dict = mutation_params)
+def get_basic_mutation(mutation_params, *, operator_defaults=None):
+    add_kwarg_to_operator = partial(
+        add_base_param_to_operator, target_dict=mutation_params, operator_defaults=operator_defaults)
 
     term_mutation = TermMutation([])
 

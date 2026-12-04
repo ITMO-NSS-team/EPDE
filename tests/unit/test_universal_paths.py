@@ -35,6 +35,7 @@ from epde.operators.common import product_rule as PR
 from epde.operators.common import system_redundancy as SR
 from epde.operators.multiobjective import plain_moves as PM
 from epde.optimizers.nsga import per_variable as PV
+from epde.structure.evaluation_rows import EvaluationContext
 
 U, V = 'u{power: 1.0}', 'v{power: 1.0}'
 DU, DV = 'du/dx0{power: 1.0}', 'dv/dx0{power: 1.0}'
@@ -122,14 +123,9 @@ def _index(population, member):
 
 
 @pytest.fixture(autouse=True)
-def _plain_state(monkeypatch):
-    """Every cache plain mode keeps between calls starts empty and is put back after the test."""
-    for module, name, empty in ((PF, '_SIBLINGS', {}), (PF, '_PLAIN_TOKENS', {}), (FP, '_LIBRARY', {}),
-                                (FP, '_STORES', {}), (FP, '_WARNED', set()), (PR, '_GROUPS', {}),
-                                (SR, '_REPORTED', set())):
-        monkeypatch.setattr(module, name, type(empty)())
-    monkeypatch.setitem(PF._ORDER, 'rng', None)
-    yield
+def _reset_operator_caches(monkeypatch):
+    monkeypatch.setattr(SR, '_REPORTED', set())
+    FP.reset()
 
 
 @pytest.fixture(scope='module')
@@ -172,6 +168,10 @@ def weak_fit():
 
 class TestPlainFitUnderUniversal:
 
+    @pytest.fixture
+    def context(self):
+        return EvaluationContext(None)
+
     def test_only_a_plain_own_derivative_is_a_target_candidate(self, strong_fit):
         texts = {'u': f'0.5 * {U} * {DU} + 0.3 * {V} + 0.0 = {DU}', 'v': f'1.0 * {U} + 0.0 = {DV}'}
         eq = _system(strong_fit.pool, texts, {'u': [0.5, 0.3, 0.0], 'v': [1.0, 0.0]}).vals['u']
@@ -192,13 +192,13 @@ class TestPlainFitUnderUniversal:
         assert not any(PF.is_plain_term(term, 'u') for term in eq.structure)
         return eq
 
-    def test_the_plain_target_repair_brings_a_plain_term(self, strong_fit):
+    def test_the_plain_target_repair_brings_a_plain_term(self, strong_fit, context):
         eq = self._without_plain_target(strong_fit.pool)
         np.random.seed(0)
-        assert PF._ensure_target(eq, plain=True)
+        assert PF._ensure_target(eq, plain=True, context=context)
         assert any(PF.is_plain_term(term, 'u') for term in eq.structure)
 
-    def test_a_failed_plain_target_repair_rolls_the_structure_back(self, strong_fit, monkeypatch):
+    def test_a_failed_plain_target_repair_rolls_the_structure_back(self, strong_fit, monkeypatch, context):
         eq = self._without_plain_target(strong_fit.pool)
         calls = []
 
@@ -207,23 +207,24 @@ class TestPlainFitUnderUniversal:
             self.structure = [self.structure[0]]          # a change that brings no plain term
         monkeypatch.setattr(type(eq), 'restore_property', no_plain_term)
         before = list(eq.structure)
-        assert PF._ensure_target(eq, plain=True) is False
+        assert PF._ensure_target(eq, plain=True, context=context) is False
         assert len(calls) == PF.ENSURE_MAX_ITER and all(calls)
         assert len(eq.structure) == len(before)
         assert all(a is b for a, b in zip(eq.structure, before))
 
-    def test_the_variable_order_is_the_identity_without_a_choice(self, strong_fit):
+    def test_the_variable_order_is_the_identity_without_a_choice(self, strong_fit, context):
         system = _fitted_systems(strong_fit.population)[0]
         equations = list(system)
         fitted = [PF._fitted(eq) for eq in equations]
         with _active(_config(**UNIVERSAL)):
             params = PF.plain_params()
             assert params['variable_order'] == 'random'
-            assert PF._variable_order(equations[:1], fitted[:1], params) == ([0], None)
-            assert PF._variable_order(equations, fitted, dict(params, variable_order='fixed')) == ([0, 1], None)
+            assert PF._variable_order(equations[:1], fitted[:1], params, context=context) == ([0], None)
+            fixed = dict(params, variable_order='fixed')
+            assert PF._variable_order(equations, fitted, fixed, context=context) == ([0, 1], None)
 
     @pytest.mark.parametrize('claims', ['fitted', 'genes'])
-    def test_settled_claims_keep_step_one_in_order_and_permute_the_test(self, strong_fit, claims):
+    def test_settled_claims_keep_step_one_in_order_and_permute_the_test(self, strong_fit, claims, context):
         system = deepcopy(_fitted_systems(strong_fit.population)[0])
         equations = list(system)
         if claims == 'genes':
@@ -237,10 +238,10 @@ class TestPlainFitUnderUniversal:
         expected = np.random.default_rng([seed, 0x5256]).permutation(len(equations)).tolist()
         with _active(_config(**UNIVERSAL)):
             params = PF.plain_params()
-            PF.start_variable_order(seed)
+            PF.start_variable_order(seed, context=context)
             np.random.seed(5)
             state = np.random.get_state()
-            order, test_order = PF._variable_order(equations, fitted, params)
+            order, test_order = PF._variable_order(equations, fitted, params, context=context)
             after = np.random.get_state()
         assert order == [0, 1]
         assert test_order == expected == [1, 0]
@@ -327,14 +328,14 @@ class TestFillOnWeakRows:
                 labels = [term.factors_labels for term in eq.structure]
                 assert len(set(labels)) == len(labels)
                 assert other_target not in labels
-                store = FP._STORES['u']
+                store = global_var.samples_manager.context.fill_prune.stores['u']
                 Gn, ok = store['Gn'], store['ok']
                 assert ok.any()
                 np.testing.assert_allclose(np.diag(Gn)[ok], 1.0, rtol=0, atol=1e-12)
                 np.testing.assert_allclose(Gn, Gn.T, rtol=0, atol=1e-12)
                 assert np.all(np.abs(Gn[np.ix_(ok, ok)]) <= 1.0 + 1e-9)
                 FP.fill(eq, target, [term for term in eq.structure if term is not target], system, params)
-                assert FP._STORES['u'] is store
+                assert global_var.samples_manager.context.fill_prune.stores['u'] is store
 
     @pytest.mark.parametrize('var, law', [('u', 'v'), ('v', 'u')])
     def test_the_beam_finds_the_law_on_clean_data(self, weak_fit, var, law):
@@ -347,7 +348,7 @@ class TestFillOnWeakRows:
             np.random.seed(0)
             with PM.mutating_system(system):
                 FP.fill(eq, target, [term for term in eq.structure if term is not target], system, params)
-        store = FP._STORES[var]
+        store = global_var.samples_manager.context.fill_prune.stores[var]
         keys = [key for key in store['beams'] if key[0] == var and key[1] == target.factors_labels]
         assert len(keys) == 1
         status, levels = store['beams'][keys[0]]
@@ -371,7 +372,7 @@ class TestFillOnWeakRows:
             # A system that does not hold this equation is no system for it either.
             assert FP.fill(eq, target, features, deepcopy(system), params) is False
         assert len(eq.structure) == len(before) and all(a is b for a, b in zip(eq.structure, before))
-        assert FP._STORES == {}
+        assert global_var.samples_manager.context.fill_prune.stores == {}
 
     def test_a_fill_mutation_resets_the_equation_and_keeps_the_gene(self, weak_fit, monkeypatch):
         filled = []
@@ -537,8 +538,8 @@ class TestWeakEndToEnd:
                     eq = system.vals[var]
                     if eq.target is not None:
                         assert PF.is_plain_term(eq.target, var)
-            assert FP._STORES
-            assert set(FP._STORES) <= {'u', 'v'}
+            assert global_var.samples_manager.context.fill_prune.stores
+            assert set(global_var.samples_manager.context.fill_prune.stores) <= {'u', 'v'}
         finally:
             global_var.samples_manager.reset()
             set_active_config(previous)

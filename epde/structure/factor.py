@@ -20,8 +20,9 @@ except ImportError:
 import epde.globals as global_var
 from epde.structure.Tokens import TerminalToken
 from epde.supplementary import factor_params_to_str, train_ann, use_ann_to_predict, exp_form
+from epde.structure.evaluation_rows import accepts_context, call_with_context, resolve_context
 from epde.structure.structure_template import _deepcopy_slots
-from epde.evaluators import simple_function_evaluator
+from epde.evaluators import CustomEvaluator, simple_function_evaluator
 
 
 # A parameter declared with a grid (``TokenFamily.set_params(param_grids=...)``,
@@ -58,7 +59,8 @@ class EvaluatorContained(object):
         self._evaluator = eval_function
         # self.eval_kwargs_keys = eval_kwargs_keys
 
-    def apply(self, token, func_args=None): # , **kwargs structural=False, , torch_mode=False
+    @accepts_context
+    def apply(self, token, func_args=None, *, context=None):
         """
         Apply the defined evaluator to evaluate the token with specific parameters.
 
@@ -71,8 +73,9 @@ class EvaluatorContained(object):
             `TypeError`
                 If the evaluator could not be applied to the token.
         """
-        # assert list(kwargs.keys()) == self.eval_kwargs_keys, f'Kwargs {kwargs.keys()} != {self.eval_kwargs_keys}'
-        return self._evaluator(token, func_args) # structural, , torch_mode = torch_mode
+        evaluator = self._evaluator
+        operation = evaluator.__call__ if isinstance(evaluator, CustomEvaluator) else evaluator
+        return call_with_context(operation, context, token, func_args)
 
 
 class Factor(TerminalToken):
@@ -290,80 +293,42 @@ class Factor(TerminalToken):
             factor_family = [family for family in evaluator.families if family.ftype == self.ftype][0]
             self._evaluator = factor_family._evaluator # TODO: fix calling private attribute
             
-    def evaluate(self, grids: Union[Dict[int, List[np.ndarray]], List[np.ndarray]] = None) -> Dict[int, np.ndarray]: # change structura; tp normalized?
-        # structural=False, torch_mode: bool = False
-        assert self.cache_linked, 'Missing linked cache.'
+    @accepts_context
+    def evaluate(self, grids: Union[Dict[int, List[np.ndarray]], List[np.ndarray]] = None,
+                 *, context=None) -> Dict[int, np.ndarray]:
+        context = resolve_context(context)
+        if context is None:
+            assert self.cache_linked, 'Missing linked cache.'
+        manager = context.manager if context is not None else global_var.samples_manager
         if self.is_deriv and grids is not None:
-            raise Exception('Derivatives have to evaluated on the initial grid') # What is the logic behind it?
+            raise Exception('Derivatives have to evaluated on the initial grid')
 
-        # Key the tensor cache on ``structural_label`` rather than
-        # ``cache_label``: continuous-tolerance params (e.g. trig
-        # ``freq`` with ``equality_ranges['freq'] > 0``) collapse into
-        # bucket indices, so two trig factors with freq=1.99999999 and
-        # freq=2.00000001 share one cache entry instead of evaluating
-        # separately. For factors with only exact-tolerance params
-        # (derivatives, grid, const, ...) the two labels are equal so
-        # behaviour is unchanged.
-        tcache_key = self.structural_label
-        # key = 'structural' if structural else 'base'
-        if (tcache_key, False) in global_var.samples_manager and grids is None:
-            return global_var.samples_manager.get(tcache_key) # structural=structural, torch_mode = torch_mode
+        tcache_key = self.cache_label
+        if grids is None and (tcache_key, False) in manager:
+            return manager.get(tcache_key)
 
-        else:
-            if self.is_deriv and self.evaluator._evaluator != simple_function_evaluator:
-                if grids is not None:
-                    raise Exception('Data-reliant tokens shall not get grids as arguments for evaluation.')
-                if isinstance(self.variable, str):
-                    var = self._all_vars.index(self.variable)
-                    func_arg: Dict[int, np.ndarray] = global_var.samples_manager.get(label=None, deriv_code=(var, self.deriv_code)) 
-                    #    [global_var.tensor_cache.get(label=None, deriv_code=(var, self.deriv_code)),]
-                elif isinstance(self.variable, (list, tuple)):
-                    func_args: Dict[List[np.ndarray]] = dict()
-                    for var_idx, code in enumerate(self.deriv_code):
-                        assert len(self.variable) == len(self.deriv_code)
-                        var_by_samples = global_var.samples_manager.get(label=None, deriv_code=(self.variable[var_idx], code))  # global_var.tensor_cache.get(label=None, deriv_code=(self.variable[var_idx], code))
-                        for key, sample_val in var_by_samples.items():
-                            if len(func_args) == 0:
-                                func_args[key] = [sample_val,]
-                            else:
-                                func_args[key].append(sample_val)
-
-                value = self.evaluator.apply(self, func_args = func_arg)
+        if self.is_deriv and self.evaluator._evaluator != simple_function_evaluator:
+            if isinstance(self.variable, str):
+                var = self._all_vars.index(self.variable)
+                func_args = manager.get(label=None, deriv_code=(var, self.deriv_code))
             else:
-                if grids is None:
-                    grids = [None,]
-                if isinstance(grids, list):
-                    grids = {-1: grids}
+                assert len(self.variable) == len(self.deriv_code)
+                func_args = {}
+                for var, code in zip(self.variable, self.deriv_code):
+                    samples = manager.get(label=None, deriv_code=(var, code))
+                    for key, value in samples.items():
+                        func_args.setdefault(key, []).append(value)
+            values = call_with_context(self.evaluator.apply, context, self, func_args=func_args)
+            self.saved['base'] = manager.add(tcache_key, values)
+            return values
 
-                if not isinstance(grids, dict):
-                    raise TypeError(f'grids have to be a dict, yet obtained {type(grids)} - typed object.')
-                # else:
-                #     assert isinstance(func_args, dict), \
-                #         'Arg. func_args for CustomEvaluator must be None or DICT of lists of np.ndarrays.'
-                #     assert all([isinstance(func_arg, list) for func_arg in func_args]), \
-                #         'Arg. func_args for CustomEvaluator must be None or dict of LISTS of np.ndarrays.'
-                #     assert all([all([isinstance(arr, np.ndarray) for arr in func_arg]) for func_arg in func_args]), \
-                #         'Arg. func_args for CustomEvaluator must be None or dict of lists of NP.NDARRAYS.'
-                value = self.evaluator.apply(self, func_args = grids)
-            if grids is None:
-                if self.is_deriv and self.evaluator._evaluator == simple_function_evaluator:
-                    full_deriv_code = (self._all_vars.index(self.variable), self.deriv_code)
-                else:
-                    full_deriv_code = None
-
-                # if key == 'structural' and self.status['structural_and_defalut_merged']:
-                #     self.saved[key] = global_var.tensor_cache.add(tcache_key, value, structural=False,
-                #                                                   deriv_code=full_deriv_code)
-                #     global_var.tensor_cache.use_structural(use_base_data=True,
-                #                                            label=tcache_key)
-                # elif key == 'structural' and not self.status['structural_and_defalut_merged']:
-                #     global_var.tensor_cache.use_structural(use_base_data=False,
-                #                                            label=tcache_key,
-                #                                            replacing_data=value)
-                # else:
-                self.saved['base'] = global_var.samples_manager.add(tcache_key, value, structural=False,
-                                                                   deriv_code=full_deriv_code)
-            return value
+        if grids is None:
+            grids = [None]
+        if isinstance(grids, list):
+            grids = {-1: grids}
+        if not isinstance(grids, dict):
+            raise TypeError(f'grids have to be a dict, yet obtained {type(grids)} - typed object.')
+        return call_with_context(self.evaluator.apply, context, self, func_args=grids)
 
     def _invalidate_label_cache(self):
         """Drop memoized ``cache_label`` / ``structural_label`` /

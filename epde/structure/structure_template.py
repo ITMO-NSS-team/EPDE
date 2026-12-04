@@ -14,6 +14,8 @@ try:
 except ImportError:
     from collections import Iterable
 
+from epde.structure.evaluation_rows import accepts_context, call_with_context
+
 
 def _deepcopy_slots(src, memo, attrs_to_avoid_copy=(), attrs_to_share_by_ref=()):
     """Slot-aware deep copy used by Term/Equation/SoEq/Factor.
@@ -86,12 +88,13 @@ class ComplexStructure(object):
         raise NotImplementedError(
             'Functionality of this method has been moved to the evolutionary operator declaration')
 
-    def evaluate(self): # , structural=False
+    @accepts_context
+    def evaluate(self, *, context=None):
         assert len(self.structure) > 0, 'Attempt to evaluate an empty complex structure'
         if len(self.structure) == 1:
-            return self.structure[0].evaluate() # structural
+            return call_with_context(self.structure[0].evaluate, context)
         try:
-            evaluated = [elem.evaluate() for elem in self.structure] # structural
+            evaluated = [call_with_context(elem.evaluate, context) for elem in self.structure]
             if isinstance(evaluated[0], dict):
                 res = dict()
                 for key in evaluated[0].keys():

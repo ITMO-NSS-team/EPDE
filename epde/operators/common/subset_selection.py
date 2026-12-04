@@ -9,7 +9,7 @@ Gram space (one weighted Gram per library, one k x k solve per subset). This
 module holds those primitives for the two system right-part modes that fit
 subsets themselves instead of running a sparsity operator:
 
-* ``system_rps_mode='assignment'`` (``right_part_selection._equation_variants``)
+* ``system_rps_mode='assignment'`` (``system_target_selection._equation_variants``)
   tabulates every subset's Discrepancy and Instability and keeps the
   non-dominated ones;
 * ``system_rps_mode='plain'`` (``plain_fit._versions``) fits a candidate's own
@@ -123,7 +123,7 @@ def subset_table(f, t, w, *, intercept: str = 'selectable',
 
     Amplification is the production guard ratio
     ``A(S) = sum_j |c_j| * ||col_j||_W / ||y||_W`` -- the same quantity
-    ``right_part_selection.amplification_ratio`` computes against
+    ``objectives.amplification_ratio`` computes against
     ``search_space.rps_amplification_cap``, including the intercept's
     ``|c| * sqrt(sum w)`` contribution under ``'selectable'``.
 
@@ -296,17 +296,20 @@ def mask_of(subset, n_cols):
 # Writing a fitted support onto an equation
 # --------------------------------------------------------------------------
 def trajectory_gram(gram_setup, X, y, sw, grid_shape, gram_mode, main_var,
-                    key):
+                    key, *, context=None, equation=None):
     """One trajectory's Gram view: ``gram_setup`` when the caller already
     holds one, else built here for the Gram-coupled metrics, else ``None`` (a
     basis-free metric needs none)."""
+    if gram_setup is None and gram_mode == 'vcoef_weak':
+        from epde.operators.common.weak_vcoef import equation_setup
+        return equation_setup(equation, key, y, sw, context=context)
     if gram_setup is None and gram_mode is not None:
         # ``sample_key`` selects the trajectory whose field the
         # Taylor-microscale basis resolution reads -- see the same
         # note in PhysicsInformedLasso.fit.
         gram_setup = (
             VaryingCoefSetup(X, y, sw, grid_shape, main_var=main_var,
-                             sample_key=key)
+                             sample_key=key, context=context)
             if gram_mode == 'vcoef'
             else GramSetup(X, y, sw, grid_shape))
     return gram_setup

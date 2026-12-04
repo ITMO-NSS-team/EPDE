@@ -4,6 +4,7 @@ right-part selection, crossover, mutation, the initial sorting -- is shared."""
 import numpy as np
 
 from epde.operators.utils.template import CompoundOperator
+from epde.optimizers.candidate_history import outcome
 
 
 def plane_crowding(systems) -> np.ndarray:
@@ -99,6 +100,7 @@ class AppendUpdater(CompoundOperator):
     def apply(self, objective, arguments: dict):
         offspring, levels_obj = objective
         levels_obj.population.append(offspring)
+        outcome(offspring, 'handover', 'nsga.append')
 
     def use_default_tags(self):
         self._tags = {'pareto level update', 'custom level', 'no suboperators', 'inplace'}

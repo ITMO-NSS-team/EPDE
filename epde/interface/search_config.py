@@ -155,6 +155,7 @@ class DomainConfig:
       does not enter them. They work neither with the solver nor with
       ``evaluation_stride`` (weak picks its own lattice), and they do not work
       with ``instability_metric='vcoef'``, which reads pointwise fields.
+      Select ``'vcoef_weak'`` to integrate physical coefficient modes in each weak window.
 
     ``weak_window_products`` (one of :data:`WEAK_WINDOW_PRODUCTS`) widens the
     weak window score. Under ``evaluation_form='weak'``, ``'pairs'`` adds to
@@ -281,13 +282,12 @@ class SearchSpaceConfig:
     * ``factor_move_probability`` -- the chance that a mutation edits one
       factor of a term instead (power +-1, add or drop a factor).
       ``'auto'``: 1/6 / 0.
-    * ``invariant_terms`` -- one of :data:`INVARIANT_TERMS`: ``'keep'`` (the
-      default) every term; ``'refuse'`` reads the exact polynomial
-      invariants of the variables off the data (``c**2 + s**2 = 1`` of a
-      heading vector) with their derivatives and leaves out of every fit a
-      term they make redundant, so no identity of the variables can be
-      written (``epde.operators.common.invariant_terms``). Data without such
-      an invariant keep every term.
+    * ``invariant_terms`` -- the default ``'keep'`` preserves all terms. A
+      plain fit checks for exact polynomial identities across the supplied
+      recordings. If it finds one, such as ``c**2 + s**2 = 1`` for a heading
+      vector, it reports the identity and suggests ``'refuse'`` for a future
+      search. In ``'refuse'`` mode, each fit excludes terms made redundant by
+      these identities and their derivatives.
 
     ``equation_terms_max_number`` bounds an equation's STRUCTURE in every
     mode: the terms it holds, the target included -- the library
@@ -462,6 +462,8 @@ def check_evaluation_form(form, stride, use_solver, instability_metric) -> None:
     if form not in EVALUATION_FORMS:
         raise ValueError('domain.evaluation_form must be one of {0}, instead got {1!r}.'.format(
             list(EVALUATION_FORMS), form))
+    if instability_metric == 'vcoef_weak' and form != 'weak':
+        raise ValueError("objectives.instability_metric='vcoef_weak' requires domain.evaluation_form='weak'.")
     if form != 'weak':
         return
     if use_solver:
@@ -733,7 +735,7 @@ def check_rps_params(rps_mode, terms, params) -> None:
 #:   everything else -> NO Gram at all: 'chi2', 'chi2_centered', 'het',
 #:                      'het_raw', 'tile', 'dyad' and 'survival' score
 #:                      straight from the active columns.
-_GRAM_BY_INSTABILITY = {'vcoef': 'vcoef', 'cv': 'axis'}
+_GRAM_BY_INSTABILITY = {'vcoef': 'vcoef', 'vcoef_weak': 'vcoef_weak', 'cv': 'axis'}
 
 
 @dataclass(frozen=True)
@@ -759,7 +761,7 @@ class ObjectivesConfig:
     sparsity_kwargs: dict = field(default_factory=dict)
     #: ``mean`` averages separate fits. ``joint`` fits shared coefficients.
     multisample_mode: str = 'mean'
-    #: Give NSGA-II one WAPE axis per recording and equation with ``per_record``.
+    #: Give NSGA-II a WAPE and an instability axis per recording and equation with ``per_record``.
     multisample_discrepancy: str = 'mean'
     #: Joint fit weights: equal record totals or the original row weights.
     multisample_weighting: str = 'samples'
@@ -1145,11 +1147,16 @@ class RuntimeConfig:
     ``predict()``, ``solver_forms()`` and ``visualize_solutions()`` all read
     them after fit. Use ``EpdeSearch.close()``, or the context-manager form,
     to release those too.
+
+    ``record_candidate_history`` retains ordered proposals, completed system
+    fits and population decisions for analysis through ``DiscoveryResult``.
+    Disable it to avoid accumulating history for long searches.
     """
     memory_for_cache: Union[int, float] = 15
     verbose_params: dict = field(
         default_factory=lambda: {'show_iter_idx': True})
     free_tensor_cache_after_fit: bool = True
+    record_candidate_history: bool = True
 
 
 # ---------------------------------------------------------------------------
@@ -1636,12 +1643,14 @@ def _group_overrides(overrides: dict) -> Dict[str, dict]:
 #: over every dyadic partition of every grid axis in turn, then over the
 #: axes; parameter-free; the default), 'het' (per-block refits,
 #: calibrated heterogeneity bounded to [0, 1]) and
-#: 'het_raw' (the same heterogeneity, unbounded tau^2 / theta_bar^2).
+#: 'het_raw' (unbounded tau^2 / theta_bar^2). The opt-in
+#: 'het_corrected' and 'het_raw_corrected' fit the same block model in
+#: unit-column coordinates and calibrate with relative observation weights.
 METRIC_MENUS = {
     'discrepancy_metric': ('wape', 'l2', 'l2_relative', 'scale_invariant'),
     'complexity_metric': ('factors', 'terms'),
-    'instability_metric': ('vcoef', 'cv', 'survival', 'tile', 'het', 'chi2',
-                           'chi2_centered', 'het_raw', 'dyad'),
+    'instability_metric': ('vcoef', 'vcoef_weak', 'cv', 'survival', 'tile', 'het', 'chi2',
+                           'chi2_centered', 'het_raw', 'dyad', 'het_corrected', 'het_raw_corrected'),
     'single_objective_metric': ('discrepancy', 'instability'),
     'second_objective': ('instability', 'complexity'),
 }
@@ -1692,7 +1701,8 @@ def _check_types(resolved: dict) -> None:
                  ('objectives', 'anchor_on_residual'),
                  ('solver', 'use_solver'), ('solver', 'use_cache'),
                  ('solver', 'use_fourier'), ('solver', 'use_adaptive_lambdas'),
-                 ('runtime', 'free_tensor_cache_after_fit'))
+                 ('runtime', 'free_tensor_cache_after_fit'),
+                 ('runtime', 'record_candidate_history'))
     for group, key in bool_keys:
         value = resolved[group][key]
         if not isinstance(value, bool):
@@ -1738,9 +1748,9 @@ def _check_types(resolved: dict) -> None:
         raise ValueError("objectives.multisample_mode='joint' requires "
                          "system_rps_mode='plain', 'assignment' or 'repair'.")
     if (objectives['multisample_mode'] == 'joint' and rps_mode == 'repair'
-            and objectives['instability_metric'] in ('cv', 'vcoef')):
+            and objectives['instability_metric'] in ('cv', 'vcoef', 'vcoef_weak')):
         raise ValueError("objectives.multisample_mode='joint' with system_rps_mode='repair' "
-                         "needs a basis-free instability_metric (not 'cv' or 'vcoef'): the "
+                         "needs a basis-free instability_metric (not 'cv', 'vcoef' or 'vcoef_weak'): the "
                          'joint sparse fit averages each record\'s column scores.')
     # The mode's settings, defaults filled in; a key of another mode raises.
     space['system_rps_params'] = resolve_rps_params(rps_mode, space['system_rps_params'])

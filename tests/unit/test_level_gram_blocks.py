@@ -15,15 +15,16 @@ Pinned here:
 import numpy as np
 import pytest
 
+from epde.structure.evaluation_rows import EvaluationContext
 from epde.operators.common import survival
 from epde.operators.common.survival import (_DESIGN_SOLVES, _dyadic_slab_edges, _level_gram_blocks,
                                             _median_axis0, _reference_width, _solve_min_norm,
                                             dyad_scores, dyad_t_design_factors, dyad_t_scores)
 
 
-@pytest.fixture(autouse=True)
-def _no_kept_grams(monkeypatch):
-    monkeypatch.setattr(survival, '_PAIRED_GRAMS', [])
+@pytest.fixture
+def context():
+    return EvaluationContext(None)
 
 
 def _bytes_equal(a, b):
@@ -44,7 +45,7 @@ def _with_ones(X):
     return np.hstack([X, np.ones((X.shape[0], 1))])
 
 
-def _augmented_dyad_t_scores(features, target, sample_weights, grid_shape, fit_intercept=True):
+def _augmented_dyad_t_scores(features, target, sample_weights, grid_shape, fit_intercept=True, *, context=None):
     """dyad_t_scores before the constant-free Gram (Oct 27): the augmented Grams of every
     partition, sliced to the fit's width, and the slab designs factored up front."""
     X = np.asarray(features, dtype=float)
@@ -127,16 +128,31 @@ class TestThePairedGram:
         X, y, w = _design(n, p, seed=2)
         return X, y, w, _dyadic_slab_edges(n, (n,), 28)[-1]
 
-    def test_the_version_with_the_ones_column_is_served_its_own_bytes(self):
+    def test_standalone_scores_do_not_use_the_active_search(self):
+        from test_discovery_pipeline import search
+
+        X, y, w, _ = self._setup()
+        shape = (len(y),)
+        with search() as session:
+            owner = session._evaluation_context
+            for fit_intercept in (False, True):
+                expected = dyad_scores(X, y, w, shape, fit_intercept=fit_intercept)
+                assert not owner.paired_grams
+                actual = dyad_scores(X, y, w, shape, fit_intercept=fit_intercept, context=owner)
+                assert _bytes_equal(actual, expected)
+                assert len(owner.paired_grams) == int(not fit_intercept)
+                owner.replace_rows(None)
+
+    def test_the_version_with_the_ones_column_is_served_its_own_bytes(self, context):
         X, y, w, edges = self._setup()
         n = X.shape[0]
         S1 = _with_ones(X)
-        own = _level_gram_blocks(S1, y, w, (n,), edges, append_constant=False)
-        assert survival._PAIRED_GRAMS == [], 'a design with a ones column is never kept'
-        S = _level_gram_blocks(X, y, w, (n,), edges, append_constant=False)
-        assert len(survival._PAIRED_GRAMS) == 1
-        served = _level_gram_blocks(S1, y, w, (n,), edges, append_constant=False)
-        kept = survival._PAIRED_GRAMS[0]
+        own = _level_gram_blocks(S1, y, w, (n,), edges, append_constant=False, context=context)
+        assert context.paired_grams == [], 'a design with a ones column is never kept'
+        S = _level_gram_blocks(X, y, w, (n,), edges, append_constant=False, context=context)
+        assert len(context.paired_grams) == 1
+        served = _level_gram_blocks(S1, y, w, (n,), edges, append_constant=False, context=context)
+        kept = context.paired_grams[0]
         assert served[0] is kept[4] and served[1] is kept[5]
         assert not served[0].flags.writeable and not served[1].flags.writeable
         assert _bytes_equal(served[0], own[0]) and _bytes_equal(served[1], own[1])
@@ -144,11 +160,41 @@ class TestThePairedGram:
         assert _bytes_equal(served[0], augmented[0][:, :4, :4]) and _bytes_equal(served[1], augmented[1][:, :4])
         assert _bytes_equal(S[0], augmented[0][:, :3, :3]) and _bytes_equal(S[1], augmented[1][:, :3])
 
+    @pytest.mark.parametrize('invalidate', ['rows', 'rebind', 'close'])
+    def test_only_the_owning_search_releases_arrays(self, invalidate):
+        import weakref
+        from test_discovery_pipeline import observations, search
+
+        X, y, w, edges = self._setup()
+        shape = (len(y),)
+        with search() as first, search() as second:
+            a, b = first._evaluation_context, second._evaluation_context
+            for owner in (a, b):
+                _level_gram_blocks(X, y, w, shape, edges, append_constant=False, context=owner)
+            refs = [weakref.ref(array) for array in a.paired_grams[0]]
+            other = [weakref.ref(array) for array in b.paired_grams[0]]
+            # The second session is active, but explicit scoring still uses the first.
+            G, Gy = _level_gram_blocks(_with_ones(X), y, w, shape, edges, append_constant=False, context=a)
+            assert G is refs[4]() and Gy is refs[5]()
+            del G, Gy
+            if invalidate == 'rows':
+                a.replace_rows(None)
+            elif invalidate == 'rebind':
+                first.create_pool(observations())
+            else:
+                first.close()
+                first.close()
+            assert not a.paired_grams and all(ref() is None for ref in refs)
+            G, Gy = _level_gram_blocks(_with_ones(X), y, w, shape, edges, append_constant=False, context=b)
+            assert G is other[4]() and Gy is other[5]()
+            del G, Gy
+        assert all(ref() is None for ref in other)
+
     @pytest.mark.parametrize('change', ['target', 'weights', 'slabs', 'design', 'zero sign'])
-    def test_a_different_version_builds_its_own(self, change):
+    def test_a_different_version_builds_its_own(self, change, context):
         X, y, w, edges = self._setup()
         n = X.shape[0]
-        _level_gram_blocks(X, y, w, (n,), edges, append_constant=False)
+        _level_gram_blocks(X, y, w, (n,), edges, append_constant=False, context=context)
         S1 = _with_ones(X)
         if change == 'target':
             y = y.copy()
@@ -164,33 +210,49 @@ class TestThePairedGram:
             zeros = np.flatnonzero(np.signbit(S1[:, 0]) & (S1[:, 0] == 0.0))
             assert zeros.size, 'fixture needs a -0.0'
             S1[zeros[0], 0] = 0.0
-        G, Gy = _level_gram_blocks(S1, y, w, (n,), edges, append_constant=False)
-        assert all(G is not kept[4] for kept in survival._PAIRED_GRAMS)
-        survival._PAIRED_GRAMS.clear()
-        G_own, Gy_own = _level_gram_blocks(S1, y, w, (n,), edges, append_constant=False)
+        G, Gy = _level_gram_blocks(S1, y, w, (n,), edges, append_constant=False, context=context)
+        assert all(G is not kept[4] for kept in context.paired_grams)
+        context.paired_grams.clear()
+        G_own, Gy_own = _level_gram_blocks(S1, y, w, (n,), edges, append_constant=False, context=context)
         assert _bytes_equal(G, G_own) and _bytes_equal(Gy, Gy_own)
 
-    def test_below_the_row_floor_nothing_is_kept(self):
+    def test_below_the_row_floor_nothing_is_kept(self, context):
         X, y, w, edges = self._setup(n=survival._PAIRED_MIN_ROWS - 1)
-        _level_gram_blocks(X, y, w, (X.shape[0],), edges, append_constant=False)
-        assert survival._PAIRED_GRAMS == []
+        _level_gram_blocks(X, y, w, (X.shape[0],), edges, append_constant=False, context=context)
+        assert context.paired_grams == []
 
-    def test_the_slab_loop_keeps_nothing(self, monkeypatch):
+    def test_the_slab_loop_keeps_nothing(self, monkeypatch, context):
         monkeypatch.setattr(survival, '_MAX_OUTER_PRODUCT_DOUBLES', 0)
         X, y, w, edges = self._setup()
-        _level_gram_blocks(X, y, w, (X.shape[0],), edges, append_constant=False)
-        assert survival._PAIRED_GRAMS == []
+        _level_gram_blocks(X, y, w, (X.shape[0],), edges, append_constant=False, context=context)
+        assert context.paired_grams == []
 
-    def test_only_the_latest_are_kept(self):
+    def test_only_the_latest_are_kept(self, context):
         X, y, w, edges = self._setup()
         n = X.shape[0]
         for k in range(survival._PAIRED_GRAMS_KEPT + 1):
-            _level_gram_blocks(X * (k + 1), y, w, (n,), edges, append_constant=False)
-        assert len(survival._PAIRED_GRAMS) == survival._PAIRED_GRAMS_KEPT
-        assert np.array_equal(survival._PAIRED_GRAMS[0][0][:, :-1], X * (survival._PAIRED_GRAMS_KEPT + 1))
+            _level_gram_blocks(X * (k + 1), y, w, (n,), edges, append_constant=False, context=context)
+        assert len(context.paired_grams) == survival._PAIRED_GRAMS_KEPT
+        assert np.array_equal(context.paired_grams[0][0][:, :-1], X * (survival._PAIRED_GRAMS_KEPT + 1))
 
 
 class TestTheScores:
+
+    def test_subset_scoring_passes_each_owner_to_the_gram_builder(self, monkeypatch, context):
+        X, y, w = _design(1024, 3)
+        grid, subsets = (32, 32), [[0], [1, 2]]
+        expected = survival.dyad_subset_scores(X, y, w, grid, subsets)
+        builder = survival._level_gram_blocks
+        owners = []
+
+        def capture(*args, **kwargs):
+            owners.append(kwargs['context'])
+            return builder(*args, **kwargs)
+
+        monkeypatch.setattr(survival, '_level_gram_blocks', capture)
+        actual = survival.dyad_subset_scores(X, y, w, grid, subsets, context=context)
+        assert owners and all(owner is context for owner in owners)
+        assert _bytes_equal(actual, expected)
 
     @pytest.mark.parametrize('shape', [(1200,), (40, 30), (6, 5, 40)])
     @pytest.mark.parametrize('fit_intercept', [True, False])
@@ -207,7 +269,7 @@ class TestTheScores:
         monkeypatch.setattr(survival, 'dyad_t_scores', _augmented_dyad_t_scores)
         assert _bytes_equal(new, dyad_scores(X, y, w, shape, fit_intercept=fit_intercept))
 
-    def test_the_paired_scores_are_the_unpaired_ones(self, monkeypatch):
+    def test_the_paired_scores_are_the_unpaired_ones(self, monkeypatch, context):
         n = survival._PAIRED_MIN_ROWS + 2000
         X, y, w = _design(n, 3, seed=5)
         S1 = _with_ones(X)
@@ -216,14 +278,12 @@ class TestTheScores:
 
         def spy(*args, **kwargs):
             out = real(*args, **kwargs)
-            served.append(any(out[0] is kept[4] for kept in survival._PAIRED_GRAMS))
+            served.append(any(out[0] is kept[4] for kept in context.paired_grams))
             return out
         monkeypatch.setattr(survival, '_level_gram_blocks', spy)
-        paired = [dyad_scores(X, y, w, (n,), fit_intercept=False),
-                  dyad_scores(S1, y, w, (n,), fit_intercept=False)]
+        paired = [dyad_scores(X, y, w, (n,), fit_intercept=False, context=context),
+                  dyad_scores(S1, y, w, (n,), fit_intercept=False, context=context)]
         assert served == [False, True]
-        monkeypatch.setattr(survival, '_PAIRED_MIN_ROWS', np.inf)
-        survival._PAIRED_GRAMS.clear()
         for M, score in zip((X, S1), paired):
             assert _bytes_equal(score, dyad_scores(M, y, w, (n,), fit_intercept=False))
             assert _bytes_equal(score, _augmented_dyad_t_scores(M, y, w, (n,), fit_intercept=False))

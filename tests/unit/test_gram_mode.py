@@ -147,8 +147,8 @@ class TestConsumersAgree:
         from epde.interface.search_config import METRIC_MENUS
         from epde.operators.common.objectives import _BASIS_FREE_METRICS
 
-        # vcoef and cv score from their own Gram setup, not the shared table.
-        gram_backed = {'vcoef', 'cv'}
+        # Gram-backed metrics use their own setup outside the shared table.
+        gram_backed = {'vcoef', 'vcoef_weak', 'cv'}
         menu = set(METRIC_MENUS['instability_metric'])
         assert gram_backed < menu
         assert menu - gram_backed == set(_BASIS_FREE_METRICS)

@@ -41,7 +41,10 @@ from epde.integrate import SolverAdapter
 # triggering deepxde's import-time backend banner when no DeepXDE solver
 # is used (the solver-free path never imports it).
 from epde.structure.main_structures import SoEq, Equation
-from epde.structure.evaluation_rows import slot_of
+from epde.operators.common.fit_rules import _rps_declined
+from epde.structure.evaluation_rows import (
+    accepts_context, call_with_context, fit_context_entry, resolve_context, slot_of,
+)
 from epde.operators.utils.template import CompoundOperator
 import epde.globals as global_var
 from epde.interface.search_config import active_config
@@ -50,6 +53,7 @@ from epde.interface.search_config import active_config
 # (e.g. projects/thesis/_vc_cache_gate.py).
 from epde.operators.common.stability import (calculate_weights, vc_stability_total_lr)  # noqa: F401
 from epde.operators.common.objectives import (
+    amplification_ratio,
     FitContext, SolverContext, EquationObjective, # SolverObjective,
     Discrepancy, Instability, # L2Discrepancy, 
     LOSS_NAN_VAL, #  SolverL2Discrepancy, PICError, DeepXDEError, 
@@ -68,7 +72,7 @@ class SolverFreeFitness(CompoundOperator):
     drives the right-part-selection scaffolding and is the value returned for
     ``EqRightPartSelector``'s ``force_out_of_place`` term-sweep.
 
-    Fitting is :class:`~epde.operators.common.right_part_selection.EqRightPartSelector`'s
+    Fitting is :class:`~epde.operators.common.equation_target_selection.EqRightPartSelector`'s
     job: it applies ``sparsity`` then ``coeff_calc`` before every call into
     here, and is the only operator that prunes (``remove_zero_terms``, once,
     after its sweep). Scoring an equation with no ``weights_internal``
@@ -93,8 +97,10 @@ class SolverFreeFitness(CompoundOperator):
         self.primary = primary if primary is not None else (
             self.objectives[0] if self.objectives else None)
 
+    @fit_context_entry
     @_loop_stats.timed('SolverFreeFitness.apply')
-    def apply(self, objective: Equation, arguments: dict, force_out_of_place: bool = False):
+    def apply(self, objective: Equation, arguments: dict, force_out_of_place: bool = False,
+              *, context=None):
         penalty_coeff = self.params['penalty_coeff']
         if not (penalty_coeff > 0. and penalty_coeff < 1.):
             raise ValueError('Incorrect penalty coefficient set, value shall be in (0, 1).')
@@ -133,21 +139,14 @@ class SolverFreeFitness(CompoundOperator):
         if force_out_of_place and np.all(_term_weights(objective) == 0):
             return None
 
-        g_fun_vals = global_var.samples_manager.row_weights(slot_of(objective), 'dmf')
-        data_shapes = global_var.samples_manager.row_shapes(slot_of(objective))
-        # print(data_shapes)
-        # try:
-        #     g_fun_vals = global_var.samples_manager.gFunc('dmf')
-        # except AttributeError:
-        #     g_fun_vals = None
-        # try:
-        #     data_shapes = global_var.samples_manager.inner_shapes
-        # except AttributeError:
-        #     data_shapes = None
-        # raise NotImplementedError('Implement me!')
-        # TODO: FIX!
+        context = resolve_context(context)
+        row_source = context if context is not None else global_var.samples_manager
+        slot = slot_of(objective, context)
+        g_fun_vals = row_source.row_weights(slot, 'dmf')
+        data_shapes = row_source.row_shapes(slot)
         ctx = FitContext(g_fun_vals=g_fun_vals, data_shape=data_shapes,
-                         penalty_coeff=penalty_coeff, for_rps=force_out_of_place)
+                         penalty_coeff=penalty_coeff, for_rps=force_out_of_place,
+                         evaluation_context=context)
 
         if force_out_of_place:
             val = primary.compute(objective, ctx)
@@ -160,7 +159,7 @@ class SolverFreeFitness(CompoundOperator):
             # sparsity case above -- so the RPS sweep never considers the
             # candidate at all. ``fitness_value`` was written on the line
             # above, so this reads THIS target's discrepancy.
-            if primary.is_degenerate(objective) or _amplification_trips(objective):
+            if primary.is_degenerate(objective) or call_with_context(_amplification_trips, context, objective):
                 return None
             return val
 
@@ -199,7 +198,8 @@ class SolverFreeFitness(CompoundOperator):
                 setattr(objective, filler.value_attr, filler.compute(objective, ctx))
             setattr(objective, filler.flag_attr, True)
             if stamp_first and filler is primary:
-                condemned = primary.is_degenerate(objective) or _amplification_trips(objective)
+                condemned = (primary.is_degenerate(objective)
+                             or call_with_context(_amplification_trips, context, objective))
         # The RPS-time is_degenerate check (fitness.py force_out_of_place branch)
         # only declines candidate TARGETS; it cannot evict an already-fitted form
         # that is non-dominated via an artificially-low instability (e.g. a single
@@ -214,7 +214,7 @@ class SolverFreeFitness(CompoundOperator):
         # the front however its weights arose.
         if condemned is None:
             condemned = primary is not None and (primary.is_degenerate(objective)
-                                                 or _amplification_trips(objective))
+                                                 or call_with_context(_amplification_trips, context, objective))
         if condemned:
             for filler in self.objectives:
                 # Complexity opts out (stamped_on_failure=False): its value
@@ -253,20 +253,19 @@ class SolverFreeFitness(CompoundOperator):
         self._tags = {'fitness evaluation', 'gene level', 'no suboperators', 'inplace'}
 
 
-def _amplification_trips(objective) -> bool:
+@accepts_context
+def _amplification_trips(objective, *, context=None) -> bool:
     """True when the CURRENT fit only reaches its target by amplifying the
     residual of a near-null feature combination: guard ratio
     A = sum|c|*||col|| / ||target|| above ``search_space.rps_amplification_cap``
     (None disables). Shared by the RPS-sweep decline (out-of-place -> return
     None, exactly like the all-features-zeroed case) and the in-place
     condemnation stamp, so the verdict is identical no matter which path
-    installed the target. Deferred import: the ratio lives with the RPS
-    machinery."""
+    installed the target."""
     cap = active_config().search_space.rps_amplification_cap
     if cap is None:
         return False
-    from epde.operators.common.right_part_selection import amplification_ratio
-    if amplification_ratio(objective) > cap:
+    if call_with_context(amplification_ratio, context, objective) > cap:
         _loop_stats.record('EqRPS.amplification_decline', 1, 1)
         return True
     return False
@@ -410,7 +409,6 @@ class SolverBasedFitness(CompoundOperator):
         # system is degenerate for the population operators, which redraw that
         # equation (``regenerate_degenerate_equations``) or drop the system,
         # and the other equations are scored once the system can be solved.
-        from epde.operators.common.right_part_selection import _rps_declined
         if any(_rps_declined(eq) for eq in objective.vals):
             _loop_stats.record('SolverBasedFitness.declined_system', 1, 1)
             return LOSS_NAN_VAL if force_out_of_place else None

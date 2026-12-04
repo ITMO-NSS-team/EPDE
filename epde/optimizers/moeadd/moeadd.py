@@ -9,7 +9,7 @@ import warnings
 from itertools import chain
 
 from typing import Union, List, Callable
-from functools import reduce
+from functools import cached_property, reduce
 
 def flatten_chain(matrix):
     return list(chain.from_iterable(matrix))
@@ -18,11 +18,13 @@ def flatten_chain(matrix):
 # from functools import reduce
 
 import epde.globals as global_var
+from epde.optimizers.candidate_history import set_epoch
 from epde.structure.main_structures import SoEq
 from epde.optimizers.moeadd.population_constr import SystemsPopulationConstructor
 from epde.optimizers.moeadd.vis import ParetoVisualizer
 
 from epde.optimizers.moeadd.solution_template import MOEADDSolution
+from epde.optimizers.moeadd.sectors import SectorAssignments
 from epde.optimizers.moeadd.strategy_elems import MOEADDSectorProcesser
 from epde.optimizers.moeadd.supplementary import fast_non_dominated_sorting, ndl_update, Equality, Inequality, acute_angle
 from scipy.spatial import ConvexHull
@@ -53,18 +55,24 @@ def checkWeightAssignmentUniqueness(arg: np.ndarray):
         assert np.sum(arg[:, sidx]) == 1, f'Columns of solution assignment in weight matrixes have to contain a single "1", instead got {arg[:, sidx]}.'
 
 
-def randomSolutionAssignment(weights: np.ndarray, solutions: List[MOEADDSolution],
+def _assign_indices(solutions, indices):
+    for solution, index in zip(solutions, indices):
+        # Optimizer membership views and standalone MOEA/D solutions accept writes.
+        if hasattr(solution, 'set_domain'):
+            solution.set_domain(index)
+    return indices
+
+
+def randomSolutionAssignment(weights: np.ndarray, solutions: list,
                              obj_normalizer=None):
+    """Return one random sector per solution. Membership views receive the assignment."""
     assert len(solutions) == weights.shape[0], 'Solutions do not match weights in length.'
-    indexes = np.random.permutation(len(solutions))
-
-    for idx, solution in enumerate(solutions):
-        solution.set_domain(indexes[idx])
+    return _assign_indices(solutions, np.random.permutation(len(solutions)))
 
 
-def marriageSolutionAssignment(weights: np.ndarray, solutions: List[MOEADDSolution],
+def marriageSolutionAssignment(weights: np.ndarray, solutions: list,
                                obj_normalizer=None):
-    """Assign each solution to a weight vector by the acute angle between them.
+    """Return each solution's matched sector and apply it to supplied membership views.
 
     The angle is taken on the NORMALIZED objective vector, the same scaling
     ``penalty_based_intersection`` applies before it selects within a sector.
@@ -130,11 +138,11 @@ def marriageSolutionAssignment(weights: np.ndarray, solutions: List[MOEADDSoluti
         print('matches\n', matches)
 
     checkWeightAssignmentUniqueness(matches)
-    for sol_idx, solution in enumerate(solutions):
-        weight_idx = np.where(matches[:, sol_idx] == 1)[0][0]
-        if global_var.verbose.show_iter_idx:
+    indices = matches.argmax(axis=0)
+    if global_var.verbose.show_iter_idx:
+        for sol_idx, weight_idx in enumerate(indices):
             print(f'Assigned weight {weight_idx} for {sol_idx}')
-        solution.set_domain(weight_idx)
+    return _assign_indices(solutions, indices)
 
 
 class ParetoLevels(object):
@@ -158,6 +166,11 @@ class ParetoLevels(object):
     
     '''
     _weights_assigned = False
+    uses_sectors = True
+
+    @cached_property
+    def sectors(self):
+        return SectorAssignments()
 
     def __init__(self,
                  population, weights: np.ndarray = None, 
@@ -324,6 +337,8 @@ class ParetoLevels(object):
             print(point.vals)
             raise Exception('Deleted something extra')
         self.population = population_cleared
+        if 'sectors' in vars(self):
+            self.sectors.discard(point)
         # Algorithm 4 line 26. ``new_levels`` above is only used to police the
         # population/levels consistency invariant; the structure itself is
         # re-derived from the surviving population.
@@ -387,8 +402,14 @@ class ParetoLevels(object):
                         else self.population)
             # The assigner compares directions, so it needs the same scaling
             # PBI uses; build it over exactly the solutions being assigned.
-            self.set_normalizer(over=assigned)
-            self._weights_assigner(self._weights, assigned, self.normalizer)
+            if self.uses_sectors or self._weights_assigner is not marriageSolutionAssignment:
+                # NSGA-II does not consume the matching. Preserve RNG draws for an
+                # explicitly stochastic assigner without retaining its associations.
+                sectors = SectorAssignments()
+                self.set_normalizer(over=assigned)
+                self._weights_assigner(self._weights, [sectors.member(s) for s in assigned], self.normalizer)
+                if self.uses_sectors:
+                    self.sectors = sectors
 
             self._weights_assigned = True
 
@@ -712,15 +733,13 @@ class MOEADDOptimizer(object):
         Returns:
             None
         """
-        if len(self.pareto_levels.population) != 0:
-            if global_var.verbose.show_iter_idx:
-                print('comparing lengths', len(args), len(self.pareto_levels.population[0].obj_funs))
-            assert len(args) == len(self.pareto_levels.population[0].obj_funs)
-            self.best_obj = np.empty(len(self.pareto_levels.population[0].obj_funs))
-        elif len(self.pareto_levels.unplaced_candidates) != 0:
-            self.best_obj = np.empty(len(self.pareto_levels.unplaced_candidates[0].obj_funs))
-        else:
+        solutions = self.pareto_levels.population or self.pareto_levels.unplaced_candidates
+        if not solutions:
             raise IndexError('No candidates added into the Pareto levels while they must not be empty.')
+        readers = solutions[0].obj_funs
+        family_count = sum(len(getattr(reader, 'ideal_values', (None,))) for reader in readers)
+        assert len(args) == family_count
+        self.best_obj = np.empty(family_count)
         for arg_idx, arg in enumerate(args):
             self.best_obj[arg_idx] = arg if isinstance(arg, int) or isinstance(arg, float) else arg() # Переделать под больше elif'ов
     
@@ -762,6 +781,12 @@ class MOEADDOptimizer(object):
 
         """
         if not self.abbreviated_search_executed:
+            # A stopped initialization checkpoint already contains its final
+            # snapshot, even when no initial candidate could be placed.
+            if getattr(self.pareto_levels, '_init_collapsed', False) and self._pareto_history:
+                return
+            if not start_epoch:
+                set_epoch(0)
             self.hist = []
             assert not type(self.best_obj) == type(None)
             # Hoist InitialParetoLevelSorting out of the per-sector
@@ -786,8 +811,6 @@ class MOEADDOptimizer(object):
                 init_block.apply(self.form_processer_args(0))
                 self._sync_weights()
             if getattr(self.pareto_levels, '_init_collapsed', False):
-                if self._pareto_history:
-                    return
                 # Init flagged a search-space collapse (see
                 # ``InitialParetoLevelSorting.apply``). Skip the epoch loop --
                 # mutation/crossover on a degenerate truncated population would
@@ -810,6 +833,7 @@ class MOEADDOptimizer(object):
                           f'with {len(self.pareto_levels.levels[0])} candidates. ***')
                 return
             for epoch_idx in range(start_epoch, epochs):
+                set_epoch(epoch_idx + 1)
                 # Refresh the PBI objective normalizer so its scale tracks
                 # the evolving population (set initially after placement in
                 # InitialParetoLevelSorting).

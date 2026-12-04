@@ -1,10 +1,13 @@
 """Portable discovery output. No member retains a cache, optimizer, or training tensor."""
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
+from typing import Optional
 
 import numpy as np
+
+from epde.optimizers.pareto import nondominated_mask
 
 
 def _json_value(value):
@@ -48,7 +51,7 @@ def _equation(eq):
     terms = [dict(factors=_term(term), coefficient=(
         float(eq.weights_final[eq.weight_index(i, target)]) if fitted else None))
              for i, term in enumerate(eq.structure) if i != target]
-    return dict(variable=eq.main_var_to_explain, text=eq.text_form,
+    return dict(variable=eq.main_var_to_explain, text=eq.text_form, target_index=target,
                 target=_term(eq.target) if fitted else None, terms=terms,
                 intercept=float(eq.intercept) if fitted else None)
 
@@ -58,20 +61,46 @@ def _system(system):
                   objectives=np.atleast_1d(system.obj_fun).astype(float).tolist())
     for reader in getattr(system, 'obj_funs', ()) or ():
         if getattr(reader, 'full_vector_dominance', False):
-            keys = system.vals.equation_keys
-            result['objective_labels'] = [dict(metric='wape', trajectory=_json_value(r), variable=v)
-                                          for r in reader.record_keys for v in keys]
-            result['objective_labels'].extend(dict(metric='instability', variable=v) for v in keys)
+            result['objective_labels'] = _json_value(reader.labels(system.vals.equation_keys))
     return result
+
+
+def _front_positions(systems):
+    if not systems:
+        return []
+    values = np.asarray([system['objectives'] for system in systems], dtype=float)
+    eligible = np.flatnonzero(np.isfinite(values).all(axis=1))
+    return eligible[nondominated_mask(values[eligible])].tolist()
 
 
 @dataclass
 class DiscoveryResult:
+    """Detached equations and measurements from one search.
+
+    With native history capture, ``candidate_history['systems']`` contains the
+    portable fitted states, including dominated systems. An ID indexes the
+    corresponding list. Distinct states retain separate IDs even when all
+    objective values tie. Repeated observations of an identical state share
+    its ID. A family's ID follows the search's structural equality.
+
+    In ``events``, epoch zero is initialization. A proposal ID leads to its
+    ordered pre-fit equations in ``supports[proposals[id]['support_id']]``.
+    A fit ID is the index of the fit event that observed that state for the
+    proposal. An offer rejected before a complete fit has no fit ID.
+    ``active_ids`` identify final survivors. ``terminal_ids`` follow the
+    reported levels or ranking, which can include NSGA-II archive members.
+    Both lists retain multiplicity and have corresponding front-ID lists.
+    Only complete, finite, unstamped fits enter the cumulative front.
+
+    Results from older files, custom optimizers/directors, or searches with
+    ``record_candidate_history=False`` have ``candidate_history=None``.
+    """
     mode: str
     levels: list
     ranked: list
     variable_fronts: dict
     measurements: list
+    candidate_history: Optional[dict] = None
 
     @classmethod
     def from_search(cls, search):
@@ -88,24 +117,47 @@ class DiscoveryResult:
             ranked = [_system(system) for system in population]
         measurements = [dict(trajectory=_json_value(key), variable=variable, **_json_value(info))
                         for (key, variable), info in search.measurement_summary.items()]
+        recorder = getattr(search, '_candidate_history', None)
+        history = None
+        if recorder is not None:
+            if search.multiobjective_mode:
+                terminal = [s for level in population for s in level]
+                records = [s for level in levels for s in level]
+                active = search.optimizer.pareto_levels.population
+            else:
+                terminal, records, active = population, ranked, population
+            history = recorder.export(terminal, records, active)
         return cls('multiobjective' if search.multiobjective_mode else 'single', levels, ranked,
-                   fronts, measurements)
+                   fronts, measurements, history)
 
     @property
     def front(self):
-        """First Pareto level or the best ranked single-objective candidate."""
+        """All finite, numerically nondominated systems across the exported levels.
+
+        Compare every stored objective by exact minimization. Keep all ties in
+        level traversal order. Single-objective results return the first ranked system.
+        """
         if self.mode == 'single':
             return self.ranked[:1]
-        return self.levels[0] if self.levels else []
+        systems = [system for level in self.levels for system in level]
+        return [systems[i] for i in _front_positions(systems)]
+
+    @property
+    def cumulative_front(self):
+        """Members of the front over recorded fits, or None when history is unavailable."""
+        if self.candidate_history is None:
+            return None
+        systems = self.candidate_history['systems']
+        return [systems[i] for i in self.candidate_history['cumulative_front_ids']]
 
     def as_dict(self):
-        return dict(schema_version=1, **_map_numbers(asdict(self)))
+        return dict(schema_version=2, **_map_numbers({k: getattr(self, k) for k in self.__dataclass_fields__}))
 
     @classmethod
     def from_dict(cls, record):
-        if record.get('schema_version') != 1:
+        if record.get('schema_version') not in (1, 2):
             raise ValueError('Unsupported EPDE result schema')
-        return cls(**{k: _map_numbers(record[k], decode=True) for k in cls.__dataclass_fields__})
+        return cls(**{k: _map_numbers(record[k], decode=True) for k in cls.__dataclass_fields__ if k in record})
 
     def save(self, path):
         Path(path).write_text(json.dumps(self.as_dict(), allow_nan=False), encoding='utf-8')

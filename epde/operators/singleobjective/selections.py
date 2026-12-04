@@ -9,6 +9,7 @@ Created on Fri Jun  4 13:49:36 2021
 import numpy as np
 from functools import reduce
 
+from epde.optimizers.candidate_history import active_history, outcome, set_epoch
 from epde.optimizers.single_criterion.optimizer import Population
 from epde.optimizers.single_criterion.supplementary import is_stamped
 from epde.optimizers.moeadd.moeadd import ParetoLevels
@@ -59,6 +60,12 @@ class RouletteWheelSelection(CompoundOperator):
         if isinstance(objective, ParetoLevels):
             raise TypeError('Tring to call method, implemented for Population class objects, to a ParetoLevels object. Must be a wrong type of evolution.')
         self_args, subop_args = self.parse_suboperator_args(arguments = arguments)
+
+        history = active_history()
+        if history is not None and history.epoch == 0:
+            for member in objective.population:
+                outcome(member, 'admitted', 'singleobjective.initialization')
+            set_epoch(1)
 
         parents_number_counted = int(len(objective.population) * self.params['parents_fraction']) # TODO: Странное упрощение 
         parents_number_counted = parents_number_counted if not parents_number_counted % 2 else parents_number_counted + 1

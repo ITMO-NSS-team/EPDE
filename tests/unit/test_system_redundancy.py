@@ -16,6 +16,8 @@ Pinned here, on Lotka-Volterra-shaped systems (a = b = c = d = 20, so u' + v' = 
 * the samples manager's axis ranges are memoised, and recomputed for a new trajectory, a reset, a changed
   boundary or a rebuilt grid.
 """
+import warnings
+
 import numpy as np
 import pytest
 
@@ -258,6 +260,38 @@ class TestTheHooks:
         monkeypatch.setattr(redundancy, 'redundant_equations', lambda equations: [0])
         system = _run(_fresh(uv_pool))
         assert all(system.vals[var].fitness_value >= LOSS_NAN_VAL for var in ('u', 'v'))
+
+
+def test_interleaved_searches_use_owner_ranges_and_reset_only_their_warnings(lv_pool):
+    from epde import CacheStoredTokens
+    from epde.interface.token_family import TFPool
+    from test_evaluation_context import _prepare, _search
+
+    harmonic = CacheStoredTokens('harmonic', ['c'], dimensionality=0,
+                                 params_ranges={'power': (1, 1)}, jet_symbols={'c': ('cos', 0, 1.)})
+    pool = TFPool(lv_pool.families + [harmonic.token_family])
+    equations = _equations(pool, f'1.0 * {U} + 0.0 = {DU}', [1., 0.],
+                           f'1.0 * c{{power: 1.0}} * {U} + 0.0 = {DU}', [1., 0.])
+    with _search() as first, _search() as second:
+        narrow = _prepare(first, 1., grid=np.linspace(0., 0.02, 160))
+        wide = _prepare(second, 1., grid=np.linspace(0., 8., 160))
+        short_range, long_range = narrow.manager.axis_ranges(), wide.manager.axis_ranges()
+        short_result = redundant_equations(equations, short_range)
+        long_result = redundant_equations(equations, long_range)
+        assert short_result and not long_result
+        for owner, expected in ((narrow, short_result), (wide, long_result), (narrow, short_result)):
+            assert redundant_equations(equations, context=owner) == expected
+        assert redundant_equations(equations, long_range, context=narrow) == long_result
+
+        def skipped(owner):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter('always')
+                assert redundant_equations(equations, [], context=owner) == []
+            return sum('no registered axis ranges' in str(w.message) for w in caught)
+
+        assert [skipped(owner) for owner in (narrow, wide, narrow, wide)] == [1, 1, 0, 0]
+        plain_fit.release(context=narrow)
+        assert [skipped(owner) for owner in (wide, narrow)] == [0, 1]
 
 
 def test_cached_reciprocal_derivative_and_independent_pair(lv_pool):

@@ -202,7 +202,8 @@ class TestRPSOwnsTheFit:
         installed, served the rerolls and the cap break; both now decline the
         candidate instead (test_rps_repair_contract.py)."""
         source = inspect.getsource(EqRightPartSelector.apply)
-        assert source.count('_fit_and_score(') == 1
+        assert source.count('self._fit_and_score') == 1
+        assert 'call_with_context(self._fit_and_score, context, objective, subop_args)' in source
         code = [line.split('#')[0] for line in source.splitlines()]
         assert not [line for line in code if 'force_out_of_place' in line]
 
@@ -222,7 +223,7 @@ class TestRPSOwnsTheFit:
         code = '\n'.join(line.split('#')[0] for line in body.splitlines())
         loop = code[:code.index('objective.remove_zero_terms()')]
         assert loop.count('break') == 1
-        simplify = loop.rindex('self.simplify_equation(objective)', 0, loop.index('break'))
+        simplify = loop.rindex('call_with_context(self.simplify_equation, context, objective)', 0, loop.index('break'))
         assert 'objective.weights_internal_evald = True' in loop[:simplify]
         assert 'objective.weights_final_evald = True' in loop[:simplify]
         returns = [line.strip() for line in loop.splitlines()

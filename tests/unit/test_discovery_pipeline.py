@@ -76,6 +76,64 @@ def test_alternating_data_and_config():
     np.testing.assert_equal(g.samples_manager[0].raw_field('u'), observations().fields['u'])
 
 
+@pytest.mark.parametrize('replacement', ['new_pool', 'failed_tensor_rebuild',
+                                         'failed_input_binding', 'interrupted_fit'])
+def test_live_results_follow_the_fitted_observations(replacement, tmp_path):
+    from epde.interface.prepared_tokens import PhasedSine1DTokens
+
+    def record(key, count, offset):
+        t = np.linspace(0, 9, count)
+        return TrajectoryData({'t': t}, {'u': offset + np.sin(t), 'v': np.cos(t)}, trajectory_id=key)
+
+    original, next_record = record('A', 100, 0), record('B', 121, 4)
+    np.random.seed(19)
+    with search(free_tensor_cache_after_fit=False) as session:
+        saved = session.discover(original)
+        path = tmp_path / 'original.json'
+        saved.save(path)
+        # A request rejected before touching the binding leaves the fit usable.
+        with pytest.raises(ValueError, match='IDs must be unique'):
+            session.create_pool([original, original])
+        assert session.result == saved
+
+        if replacement == 'new_pool':
+            session.create_pool(next_record)
+        elif replacement == 'failed_tensor_rebuild':
+            # Use the already bound trajectory, bypassing input cache replacement.
+            trajectory, = session._pool_data
+            missing = PhasedSine1DTokens(freq=(100., 200.), freq_from_data=1)
+            with pytest.raises(ValueError, match='no spectral peak'):
+                session.create_pool(trajectory, additional_tokens=missing)
+        elif replacement == 'failed_input_binding':
+            with pytest.raises(IndexError, match='boundary'):
+                session.create_pool(record('A', 3, 5))
+        else:
+            def interrupt(snapshot, epoch):
+                raise KeyboardInterrupt('interrupted after an epoch')
+
+            session.set_moeadd_params(early_stopping_callback=interrupt)
+            with pytest.raises(KeyboardInterrupt, match='after an epoch'):
+                session.fit(next_record)
+            session.set_moeadd_params()
+
+        assert not session.search_conducted
+        assert session.measurement_summary == {}
+        assert session.pareto_history == []
+        for read in (lambda: session.result, lambda: session.equations(only_print=False),
+                     lambda: session.equations_by_variable(only_print=False),
+                     session.solver_forms, lambda: session.get_equations_by_complexity(1),
+                     session.visualize_solutions):
+            with pytest.raises(AttributeError, match='fit'):
+                read()
+
+        session.fit(next_record)
+        assert session.search_conducted
+        assert {(row['trajectory'], row['rows']) for row in session.result.measurements} == {('B', 117)}
+        assert session.solver_forms()
+        assert saved == DiscoveryResult.load(path)
+        assert {(row['trajectory'], row['rows']) for row in saved.measurements} == {('A', 96)}
+
+
 def test_forward_defers_native_derivatives_until_requested(monkeypatch):
     s = search(evaluation_form='forward', free_tensor_cache_after_fit=False)
     s.set_preprocessor()
@@ -221,6 +279,8 @@ def engine_search(engine):
     if engine == 'nsga2-records':
         options.update(multisample_discrepancy='per_record', multisample_mode='joint',
                        discrepancy_metric='wape', use_solver=False)
+    elif engine == 'moeadd-plain':
+        options.update(engine='moeadd', niching='system')
     elif engine.startswith('nsga2-'):
         options.update(evaluation_form=engine.split('-')[1], early_stopping_patience=1)
         if engine == 'nsga2-weak-reorientation':
@@ -245,13 +305,103 @@ def test_plain_fit_cache_preserves_front_history_and_random_draws(monkeypatch):
     assert discover() == cached
 
 
-@pytest.mark.parametrize('engine', ['nsga2', 'moeadd', 'single', 'nsga2-forward', 'nsga2-weak',
-                                    'nsga2-weak-reorientation', 'nsga2-records'])
+@pytest.mark.parametrize('engine', ['single', 'nsga2', 'moeadd'])
+def test_keyword_forwarding_optimizer_receives_native_options(monkeypatch, engine):
+    from epde.optimizers.moeadd.moeadd import MOEADDOptimizer
+    from epde.optimizers.nsga.optimizer import NSGAOptimizer
+    from epde.optimizers.single_criterion.optimizer import SimpleOptimizer
+
+    def discover():
+        with engine_search(engine) as session:
+            if engine == 'single':
+                # The multiobjective parameter setter can leave a callback slot
+                # in a search later run with the single-objective engine.
+                session.optimizer_exec_params['early_stopping_callback'] = None
+            result = session.discover(observations(engine=engine))
+            return result.as_dict(), session.pareto_history
+
+    expected = discover()
+    cls = {'single': SimpleOptimizer, 'nsga2': NSGAOptimizer, 'moeadd': MOEADDOptimizer}[engine]
+    native = cls.optimize
+    received = []
+
+    def forward(self, **options):
+        received.append(options)
+        return native(self, **options)
+
+    monkeypatch.setattr(cls, 'optimize', forward)
+    assert discover() == expected
+    options, = received
+    assert options['epochs'] == 2
+    assert ('patience' if engine == 'single' else 'early_stopping_callback') in options
+
+
+def test_optimizer_execution_options_respect_keyword_capable_parameters():
+    from epde.interface.interface import _optimizer_execution_options
+
+    def narrow(epochs=None, /, patience=None, *args, epoch_observer=None):
+        pass
+
+    options = dict(epochs=3, patience=5, args=(), epoch_observer=object(), start_epoch=1)
+    assert _optimizer_execution_options(narrow, options, multiobjective=False) == {
+        'patience': 5, 'epoch_observer': options['epoch_observer']}
+
+    def custom(*, early_stopping_callback, **options):
+        pass
+
+    options['early_stopping_callback'] = object()
+    assert _optimizer_execution_options(custom, options, multiobjective=False) == options
+
+
+def test_only_unfitted_populations_start_a_fresh_search():
+    from copy import copy, deepcopy
+    from epde.optimizers.moeadd.population_constr import SystemsPopulationConstructor
+
+    data = observations()
+    with engine_search('nsga2') as source:
+        source.create_pool(data)
+        seed = SystemsPopulationConstructor(source.pool, terms_number=3, max_factors_in_term=1).create()
+        seeds = [seed]
+        assert source.discover(data, population=seeds).front
+        levels = source.optimizer.pareto_levels
+        fitted = levels.population[0]
+        original = tuple(fitted.obj_fun)
+        old = deepcopy(fitted)
+        for eq in old:
+            eq._fit_search_identity = eq._plain_fit_generation = None
+        pending = copy(levels)
+        pending.population, pending.history, pending.unplaced_candidates = [], set(), [old]
+        for options in (dict(population=[fitted]), dict(population=pending),
+                        dict(population=levels), dict(optimizer=source.optimizer)):
+            with pytest.raises(ValueError, match='resume'):
+                source.fit(data, **options)
+            assert source.search_conducted and tuple(fitted.obj_fun) == original
+
+        with search(evaluation_form='forward') as destination:
+            fresh = SystemsPopulationConstructor(source.pool, terms_number=3, max_factors_in_term=1).create()
+            mixed = [fresh, fitted]
+            with pytest.raises(ValueError, match='resume'):
+                destination.discover(observations(1), population=mixed)
+            assert mixed[0] is fresh and mixed[1] is fitted
+            assert not any(eq.right_part_selected or eq.fitness_calculated for eq in fresh)
+            assert not destination.search_conducted and tuple(fitted.obj_fun) == original
+        with search(engine='moeadd') as other_engine:
+            with pytest.raises(ValueError, match='optimizer'):
+                other_engine.fit(data, optimizer=source.optimizer)
+
+
+@pytest.mark.parametrize('engine', ['nsga2', 'moeadd', 'moeadd-plain', 'single',
+                                    'nsga2-forward', 'nsga2-weak', 'nsga2-weak-reorientation', 'nsga2-records'])
 def test_checkpoint_continues_in_fresh_process(tmp_path, monkeypatch, engine):
     from epde.interface.checkpoint import EpochCheckpoint
     d = observations(engine=engine)
     baseline = engine_search(engine)
     expected = baseline.discover(d)
+    if engine.startswith('nsga2'):
+        assert 'sectors' not in vars(baseline.optimizer.pareto_levels)
+    elif engine.startswith('moeadd'):
+        levels = baseline.optimizer.pareto_levels
+        assert all(levels.sectors.assigned(s) is not None for s in levels.population)
     history = dict(epochs=baseline.pareto_history, next_draw=[random.random(), np.random.random()])
     baseline.close()
     save = EpochCheckpoint.save
@@ -269,6 +419,23 @@ def test_checkpoint_continues_in_fresh_process(tmp_path, monkeypatch, engine):
         engine_search(engine).discover(d, checkpoint=path)
     with pytest.raises(ValueError, match='differ'):
         engine_search(engine).resume(path, observations(1, engine))
+    if engine == 'nsga2':
+        # Change just one setting on the original observations. The same
+        # checkpoint below must still resume after each rejected attempt.
+        for settings in (dict(engine='moeadd'), dict(system_rps_mode='repair')):
+            with search(training_epochs=2, **settings) as changed:
+                with pytest.raises(ValueError, match='differ'):
+                    changed.resume(path, d)
+    if engine == 'moeadd':
+        from epde.interface.checkpoint import _Reader
+        # A setter changes the assembled strategy after constructor config resolution.
+        with monkeypatch.context() as guard:
+            guard.setattr(_Reader, 'load', lambda self: pytest.fail('Loaded mismatched optimizer'))
+            for setting in (dict(subregion_mating_limitation=0.55), dict(PBI_penalty=2.5)):
+                with engine_search(engine) as changed:
+                    changed.set_moeadd_params(**setting)
+                    with pytest.raises(ValueError, match='settings'):
+                        changed.resume(path, d)
     code = """import json, random, sys
 import numpy as np
 sys.path.insert(0, 'tests/unit')
@@ -290,6 +457,32 @@ with open(sys.argv[4], 'w') as f:
         expected.save(tmp_path / 'uninterrupted.json')
     assert restored == expected
     assert json.loads(history_file.read_text()) == history
+
+
+def test_sector_population_export_restores_current_and_older_layouts():
+    import dill
+    from epde.loader import EPDELoader, LoaderAssistant, obj_to_pickle
+    from epde.optimizers.moeadd.moeadd import ParetoLevels
+    with engine_search('moeadd') as s:
+        s.discover(observations(engine='moeadd'))
+        levels = s.optimizer.pareto_levels
+        indices = [levels.sectors.assigned(member) for member in levels.population]
+        assert len(set(indices)) > 1
+        loader = EPDELoader()
+        saved = obj_to_pickle(levels)
+        assert saved['population_sectors'] == indices
+        # The serialized list order survives even though the reconstructed systems are new objects.
+        for legacy in (False, True):
+            if legacy:
+                del saved['population_sectors']
+                for member, index in zip(saved['population']['elements'], indices):
+                    member.update(precomputed_domain=True, _domain=index, moeadd_set=True)
+            payload = dill.dumps(saved) if legacy else loader.saves(levels)
+            reloaded = loader.loads(payload, **LoaderAssistant.pareto_levels_preset(s.pool))
+            assert isinstance(reloaded, ParetoLevels)
+            assert [reloaded.sectors.assigned(member) for member in reloaded.population] == indices
+            assert all(not hasattr(member, '_domain') for member in reloaded.population)
+            assert reloaded.sectors.assigned(levels.population[0]) is None
 
 
 def test_multiple_trajectories_with_supplied_derivatives_and_input():

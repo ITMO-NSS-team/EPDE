@@ -21,9 +21,7 @@ import epde
 import epde.globals as global_var
 from epde.interface.search_config import (WEAK_WINDOW_GATES, active_config, load_search_config,
                                           set_active_config)
-from epde.operators.common import fill_prune as FP
 from epde.operators.common import plain_fit as PF
-from epde.operators.common import product_rule as PR
 from epde.operators.common import system_redundancy as SR
 from epde.preprocessing import weak_form as WF
 from epde.structure import weak_rows as WR
@@ -45,14 +43,8 @@ SEED = 7
 # ---------------------------------------------------------------------------
 
 @pytest.fixture(autouse=True)
-def _plain_state(monkeypatch):
-    """Every cache plain mode keeps between calls starts empty and is put back after the test; the active
-    configuration is put back too."""
-    for module, name, empty in ((PF, '_SIBLINGS', {}), (PF, '_PLAIN_TOKENS', {}), (FP, '_LIBRARY', {}),
-                                (FP, '_STORES', {}), (FP, '_WARNED', set()), (PR, '_GROUPS', {}),
-                                (SR, '_REPORTED', set())):
-        monkeypatch.setattr(module, name, type(empty)())
-    monkeypatch.setitem(PF._ORDER, 'rng', None)
+def _restore_config(monkeypatch):
+    monkeypatch.setattr(SR, '_REPORTED', set())
     previous = active_config()
     yield
     set_active_config(previous)

@@ -39,7 +39,7 @@ def _recorded(call):
 class TestRedundancyOff:
 
     def test_warns_once_per_fit_and_release_rearms(self, monkeypatch):
-        monkeypatch.setattr(SR, '_axis_ranges', lambda: None)
+        monkeypatch.setattr(SR, '_axis_ranges', lambda context: None)
         SR.reset()
         try:
             equations = [object(), object()]
@@ -54,7 +54,7 @@ class TestRedundancyOff:
         assert len(after_release) == 1
 
     def test_the_result_stays_empty(self, monkeypatch):
-        monkeypatch.setattr(SR, '_axis_ranges', lambda: None)
+        monkeypatch.setattr(SR, '_axis_ranges', lambda context: None)
         SR.reset()
         try:
             with pytest.warns(global_var.EPDEUsageWarning, match='follows from the other equations'):
@@ -63,7 +63,7 @@ class TestRedundancyOff:
             SR.reset()
 
     def test_a_single_equation_is_silent(self, monkeypatch):
-        monkeypatch.setattr(SR, '_axis_ranges', lambda: None)
+        monkeypatch.setattr(SR, '_axis_ranges', lambda context: None)
         SR.reset()
         assert _recorded(lambda: SR.redundant_equations([object()])) == []
 
@@ -84,6 +84,11 @@ def _fill(equation):
 
 
 class TestFillFallback:
+
+    @pytest.fixture(autouse=True)
+    def manager(self, monkeypatch):
+        from epde.structure.domain import TrajectoriesManager
+        monkeypatch.setattr(global_var, 'samples_manager', TrajectoriesManager(), raising=False)
 
     def test_a_whole_equation_reason_warns_once_per_fit(self, monkeypatch):
         monkeypatch.setattr(FP, '_attempt', _raising('target_not_in_library'))

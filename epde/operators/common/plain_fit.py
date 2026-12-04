@@ -49,7 +49,7 @@ import itertools
 import weakref
 from collections import OrderedDict
 from contextvars import ContextVar
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import dataclass
 
 import numpy as np
@@ -57,40 +57,88 @@ import numpy as np
 import epde.globals as global_var
 from epde import _loop_stats
 from epde.interface.search_config import active_config, plain_kept_terms_cap, target_axes_of
+from epde.operators.common.fit_rules import (
+    _ensure_own_derivative, _mark_unassignable, _pruned_to_reducible, _related_to_target,
+    _subset_reducible, SeparateFitRank,
+)
 from epde.operators.common.system_redundancy import redundant_equations
-from epde.structure.evaluation_rows import current_rows, slot_of
+from epde.optimizers import candidate_history
+from epde.structure.evaluation_rows import (
+    accepts_context, call_with_context, current_rows, fit_context_entry, fit_generation_changed,
+    resolve_context, search_fit_identity, slot_of, stamp_fit, term_value_key as _term_key,
+    validate_fit_identity,
+)
 
 
-# Sibling systems by the id of the system whose fit produced them. Keyed by id
-# (with a weak reference to check it) rather than by the system: SoEq hashes and
-# compares structurally, so a dict keyed by it would merge distinct systems.
-_SIBLINGS = {}
 evaluated_system_observer = ContextVar('epde_evaluated_system_observer', default=None)
 # Entries contain only term positions, coefficients and scalar objectives.
 _FIT_CACHE_SIZE = 4096
 
 
-def _hand_over(system, siblings) -> None:
+@fit_context_entry
+def _hand_over(system, siblings, *, context=None) -> None:
+    context = resolve_context(context)
+    if candidate_history.active_history() is not None:
+        reject_pending_siblings(system, 'plain_sibling_superseded', context=context)
+        for sibling in siblings:
+            candidate_history.link_variant(system, sibling)
+            candidate_history.fitted(sibling, 'plain_sibling')
+            candidate_history.outcome(sibling, 'handover', 'plain_sibling')
     observe = evaluated_system_observer.get()
     if observe is not None:
         for fitted in (system, *siblings):
             observe(fitted)
-    for key in [key for key, (ref, _) in _SIBLINGS.items() if ref() is None]:
-        del _SIBLINGS[key]
+    if context is None and not siblings:
+        return
+    pending = context.plain_state.siblings
+    for key in [key for key, (ref, _) in pending.items() if ref() is None]:
+        del pending[key]
     if siblings:
-        _SIBLINGS[id(system)] = (weakref.ref(system), list(siblings))
+        pending[id(system)] = (weakref.ref(system), list(siblings))
     else:
-        _SIBLINGS.pop(id(system), None)
+        pending.pop(id(system), None)
 
 
-def take_siblings(system) -> list:
+def take_siblings(system, *, context=None) -> list:
     """The sibling systems (S+{1} versions no other version dominates) that the
     last plain fit of ``system`` produced, removed from the hand-over; ``[]``
     for anything else."""
-    entry = _SIBLINGS.pop(id(system), None)
+    context = resolve_context(context)
+    if context is None:
+        return []
+    entry = context.plain_state.siblings.pop(id(system), None)
     if entry is None or entry[0]() is not system:
         return []
     return entry[1]
+
+
+def pending_siblings(system, *, context=None) -> tuple:
+    """Inspect siblings awaiting placement without consuming their handover."""
+    context = resolve_context(context)
+    if context is not None:
+        entry = context.plain_state.siblings.get(id(system))
+        if entry is not None and entry[0]() is system:
+            return tuple(entry[1])
+    return ()
+
+
+def reject_pending_siblings(system, source, *, context=None) -> None:
+    """Record the verdict on siblings discarded with a fit or initial slot."""
+    for sibling in pending_siblings(system, context=context):
+        candidate_history.outcome(sibling, 'rejected', source)
+
+
+def record_rejected_variant(system, equations_by_key, source) -> None:
+    """Snapshot an already scored combination declined before installation."""
+    variant = copy(system)
+    variant.vals = copy(system.vals)
+    variant.vals.chromosome = system.vals.chromosome.copy()
+    for key, equation in equations_by_key.items():
+        variant.vals.chromosome[key] = copy(system.vals.chromosome[key])
+        variant.vals.replace_gene(key, equation)
+    candidate_history.link_variant(system, variant)
+    candidate_history.fitted(variant, source)
+    candidate_history.outcome(variant, 'rejected', source)
 
 
 def target_gene(term) -> dict:
@@ -160,16 +208,12 @@ def is_plain_term(term, var) -> bool:
     return set(names) <= {'power'} and names.get('power', 1.0) == 1.0
 
 
-#: (id(pool), variable, allowed target axes or None) -> (weak reference to the pool, whether its library holds
-#: a plain own-derivative token along those axes). The reference is checked on lookup: a new pool at a freed
-#: pool's address is checked anew.
-_PLAIN_TOKENS = {}
 #: ``restore_property`` attempts before an equation without a plain target is given up (as
-#: ``right_part_selection._ensure_own_derivative``).
+#: ``fit_rules._ensure_own_derivative``).
 ENSURE_MAX_ITER = 100
 
 
-def _check_plain_tokens(equation, axes=None) -> None:
+def _check_plain_tokens(equation, axes=None, *, context=None) -> None:
     """Fail loud when the pool can draw no plain own-derivative token for the equation's variable along
     ``axes`` (the variable's allowed target axes, None for any axis): under ``plain_target`` such an equation
     could never have a target."""
@@ -177,17 +221,20 @@ def _check_plain_tokens(equation, axes=None) -> None:
     var = equation.main_var_to_explain
     pool = equation.pool
     key = (id(pool), var, axes)
-    entry = _PLAIN_TOKENS.get(key)
+    context = resolve_context(context)
+    tokens = context.plain_state.tokens if context is not None else {}
+    entry = tokens.get(key)
     if entry is not None and entry[0]() is pool:
         found = entry[1]
     else:
-        library = library_terms(pool, factors_setting(equation))
+        library = call_with_context(library_terms, context, pool, factors_setting(equation))
         found = any(is_target_term(term, var, True, axes) for term in library)
-        _PLAIN_TOKENS[key] = (weakref.ref(pool), found)
+        tokens[key] = (weakref.ref(pool), found)
     if found:
         return
     if axes is not None:
-        if any(is_plain_term(term, var) for term in library_terms(pool, factors_setting(equation))):
+        if any(is_plain_term(term, var) for term in call_with_context(
+                library_terms, context, pool, factors_setting(equation))):
             raise ValueError(
                 "system_rps_params['target_axes']: the token pool can draw no plain derivative of {0!r} along "
                 "the allowed grid axes {1}, so no equation for it could have a target. Allow another axis in "
@@ -198,16 +245,15 @@ def _check_plain_tokens(equation, axes=None) -> None:
         "plain_target=False.".format(var))
 
 
-def _ensure_target(equation, plain: bool) -> bool:
+def _ensure_target(equation, plain: bool, *, context=None) -> bool:
     """Give ``equation`` a term that can be its target, through the same
-    ``restore_property`` step ``right_part_selection._ensure_own_derivative``
+    ``restore_property`` step ``fit_rules._ensure_own_derivative``
     uses. Under ``plain_target`` the term must be plain and along the
     variable's allowed axes (:func:`is_target_term`): an equation without one
     draws an own derivative up to :data:`ENSURE_MAX_ITER` times, its structure
     rolled back after every draw that brought none. False when none
     appeared."""
-    from epde.operators.common.right_part_selection import _ensure_own_derivative
-    rows = current_rows()
+    rows = current_rows(context)
     if getattr(rows, 'form', None) == 'forward':
         rows.ensure_target(equation)
         return True
@@ -215,7 +261,7 @@ def _ensure_target(equation, plain: bool) -> bool:
         return _ensure_own_derivative(equation)
     var = equation.main_var_to_explain
     axes = target_axes_of(plain_params(), var)
-    _check_plain_tokens(equation, axes)
+    _check_plain_tokens(equation, axes, context=context)
     if any(is_target_term(term, var, True, axes) for term in equation.structure):
         return True
     snapshot = list(equation.structure)
@@ -229,69 +275,71 @@ def _ensure_target(equation, plain: bool) -> bool:
 
 
 # ------------------------------------------------------------------ the variable order
-#: The variable order's generator: one per fit (:func:`start_variable_order`).
-_ORDER = {'rng': None}
 _ORDER_TAG = 0x5256
 
 
-def start_variable_order(seed=None) -> None:
+@fit_context_entry
+def start_variable_order(seed=None, *, context=None) -> None:
     """A new generator for ``variable_order='random'``: from ``seed``, or, for
     None, from the global random state (read, not drawn from)."""
     if seed is None:
         entropy = [int(x) for x in np.random.get_state()[1]] + [_ORDER_TAG]
     else:
         entropy = [int(seed), _ORDER_TAG]
-    _ORDER['rng'] = np.random.default_rng(entropy)
+    resolve_context(context).plain_state.order_rng = np.random.default_rng(entropy)
 
 
-def release() -> None:
+@fit_context_entry
+def release(*, context=None) -> None:
     """Drop what plain mode keeps between calls: the sibling hand-over, the plain-token verdicts, the variable
-    order's generator, the fill-and-prune library and Gram stores, the product rule's group memo, the
+    order's generator, the fill-and-prune library and Gram stores, the
     system-redundancy test's reported reasons and the invariant rule of every pool."""
-    from epde.operators.common import fill_prune, invariant_terms, product_rule, system_redundancy
-    _SIBLINGS.clear()
-    _PLAIN_TOKENS.clear()
-    _ORDER['rng'] = None
-    manager = getattr(global_var, 'samples_manager', None)
-    if manager is not None:
-        manager.plain_fits = None
-    fill_prune.reset()
-    invariant_terms.reset()
-    product_rule.reset()
-    system_redundancy.reset()
+    from epde.operators.common import fill_prune, invariant_terms, system_redundancy
+    context = resolve_context(context)
+    if context is not None:
+        context.plain_state.clear()
+        context.plain_fits = None
+    fill_prune.reset(context)
+    invariant_terms.reset(context=context)
+    system_redundancy.reset(context=context)
 
 
-def checkpoint_state():
+def checkpoint_state(context=None):
     # Rechecking a token verdict can enumerate the term library. Creating
     # those factors consumes search RNG even if the verdict itself is identical.
+    context = resolve_context(context)
+    plain = context.plain_state
     tokens = [(pool, var, axes, found)
-              for (_, var, axes), (ref, found) in _PLAIN_TOKENS.items()
+              for (_, var, axes), (ref, found) in plain.tokens.items()
               if (pool := ref()) is not None]
-    siblings = [(system, others) for ref, others in _SIBLINGS.values()
+    siblings = [(system, others) for ref, others in plain.siblings.values()
                 if (system := ref()) is not None]
-    return dict(order=_ORDER['rng'], tokens=tokens, siblings=siblings,
-                fits=getattr(global_var.samples_manager, 'plain_fits', None))
+    return dict(order=plain.order_rng, tokens=tokens, siblings=siblings, fits=context.plain_fits)
 
 
-def restore_checkpoint_state(state):
-    _ORDER['rng'] = state['order']
-    if getattr(global_var.samples_manager, 'plain_fits', None) is not None:
-        global_var.samples_manager.plain_fits.update(state.get('fits') or {})
-    _PLAIN_TOKENS.clear()
+def restore_checkpoint_state(state, context=None):
+    context = resolve_context(context)
+    plain = context.plain_state
+    plain.clear()
+    plain.order_rng = state['order']
+    fits = context.plain_fits
+    if fits is not None:
+        fits.update(state.get('fits') or {})
     for pool, var, axes, found in state['tokens']:
-        _PLAIN_TOKENS[id(pool), var, axes] = weakref.ref(pool), found
-    _SIBLINGS.clear()
+        plain.tokens[id(pool), var, axes] = weakref.ref(pool), found
     for system, others in state['siblings']:
-        _hand_over(system, others)
+        plain.siblings[id(system)] = (weakref.ref(system), list(others))
 
 
-def start_fit(seed=None, *, cache_fits=False) -> None:
+@fit_context_entry
+def start_fit(seed=None, *, cache_fits=False, context=None) -> None:
     """The per-fit state of plain mode, so that a fit does not depend on the fits before it in the process:
     every cache released, then a new variable-order generator (:func:`start_variable_order`)."""
-    release()
+    context = resolve_context(context)
+    release(context=context)
     if cache_fits:
-        global_var.samples_manager.plain_fits = OrderedDict()
-    start_variable_order(seed)
+        context.plain_fits = OrderedDict()
+    start_variable_order(seed, context=context)
 
 
 def _claims(equations, fitted, order, params):
@@ -333,7 +381,8 @@ def _claims(equations, fitted, order, params):
     return kinds, taken, draw, ensure
 
 
-def _variable_order(equations, fitted, params):
+@fit_context_entry
+def _variable_order(equations, fitted, params, *, context=None):
     """(order of step 1, order of step 4 or None) for one plain fit.
 
     Under ``variable_order='random'`` a permutation is drawn for every fit of
@@ -348,8 +397,10 @@ def _variable_order(equations, fitted, params):
     ident = list(range(n))
     if n < 2 or params['variable_order'] != 'random':
         return ident, None
-    if _ORDER['rng'] is None:
-        start_variable_order(params['variable_order_seed'])
+    context = resolve_context(context)
+    plain = context.plain_state
+    if plain.order_rng is None:
+        start_variable_order(params['variable_order_seed'], context=context)
     kinds, taken, draw, ensure = _claims(equations, fitted, ident, params)
     overlap = False
     if len(draw) > 1:
@@ -358,7 +409,7 @@ def _variable_order(equations, fitted, params):
             for term in own_derivative_terms(equations[i], taken):
                 seen.setdefault(term.factors_labels, set()).add(i)
         overlap = any(len(owners) > 1 for owners in seen.values())
-    perm = [int(x) for x in _ORDER['rng'].permutation(n)]
+    perm = [int(x) for x in plain.order_rng.permutation(n)]
     kinds_pi = _claims(equations, fitted, perm, params)[0] if perm != ident else kinds
     changed = any(kinds_pi.get(i) != kinds.get(i) for i in range(n))
     reorders = overlap and [i for i in perm if i in draw] != draw
@@ -405,31 +456,30 @@ def _read_only(result):
             None if features is None else {key: view(value) for key, value in features.items()})
 
 
-def _versions(equation, cap, coeff_calc, coeff_args, host, host_args) -> list:
+@fit_context_entry
+def _versions(equation, cap, coeff_calc, coeff_args, host, host_args, *, context=None) -> list:
     _loop_stats.record('SoEqRPS.plain.candidates', 1, 1)
-    rows = current_rows()
+    context = resolve_context(context)
+    rows = current_rows(context)
     if getattr(rows, 'fit_frequencies', False):
         from epde.operators.common.frequency_fit import fitted_factors, fit_support
         from epde.operators.common.invariant_terms import refused
         target_idx = equation.target_idx
         predictors = [j for j in range(len(equation.structure)) if j != target_idx]
         if any(fitted_factors(equation.structure[j]) for j in predictors):
-            excluded = refused(equation, [equation.structure[j] for j in predictors])
+            excluded = call_with_context(refused, context, equation,
+                                         [equation.structure[j] for j in predictors])
             kept = [j for j, skip in zip(predictors, excluded) if not skip]
             if any(fitted_factors(equation.structure[j]) for j in kept):
                 versions = []
                 for constant in ([False, True] if len(kept) < cap else [False]):
-                    variant = fit_support(equation, kept, constant, rows)
+                    variant = call_with_context(fit_support, context, equation, kept, constant, rows)
                     if variant is not None:
-                        versions.extend(_linear_versions(variant, cap, coeff_calc, coeff_args,
-                                                         host, host_args, constant))
+                        versions.extend(call_with_context(_linear_versions, context, variant, cap,
+                                                          coeff_calc, coeff_args, host, host_args, constant))
                 return _pareto_versions(versions, host)
-    return _linear_versions(equation, cap, coeff_calc, coeff_args, host, host_args)
-
-
-def _term_key(term):
-    # Preserve multiplication order and full-precision parameters in numeric fits.
-    return tuple((factor.ftype, factor.cache_label) for factor in term.structure)
+    return call_with_context(_linear_versions, context, equation, cap, coeff_calc, coeff_args,
+                             host, host_args)
 
 
 @dataclass(frozen=True)
@@ -443,15 +493,18 @@ class _CachedVersion:
     record_wape: tuple = None
     record_instability: tuple = None
 
-    def restore(self, equation, coeff_calc, coeff_args, host):
+    @accepts_context
+    def restore(self, equation, coeff_calc, coeff_args, host, *, context=None):
+        context = resolve_context(context)
         variant = equation.clone_shell()
         variant.structure = [deepcopy(equation.structure[i]) for i in self.kept]
         variant.target_idx = self.target
         variant.weights_internal = np.array(self.weights)
         variant.weights_internal_evald = True
-        coeff_calc.apply(variant, coeff_args)
+        call_with_context(coeff_calc.apply, context, variant, coeff_args)
         variant._record_wape = self.record_wape
         variant._record_instability = self.record_instability
+        stamp_fit(variant, mode='plain', context=context)
         for filler, value in zip(host.objectives, self.scores):
             setattr(variant, filler.value_attr, value)
             setattr(variant, filler.flag_attr, True)
@@ -461,19 +514,26 @@ class _CachedVersion:
         return variant
 
 
-def _linear_versions(equation, cap, coeff_calc, coeff_args, host, host_args, intercept=None) -> list:
+@fit_context_entry
+def _linear_versions(equation, cap, coeff_calc, coeff_args, host, host_args,
+                     intercept=None, *, context=None) -> list:
     """Reuse only ordered native fits on the current manager's data and fit settings."""
     _loop_stats.record('SoEqRPS.plain.fit_requests', 1, 1)
-    cache = getattr(global_var.samples_manager, 'plain_fits', None)
+    context = resolve_context(context)
+    cache = (context.plain_fits if context is not None else
+             getattr(global_var.samples_manager, 'plain_fits', None))
     if cache is None:
-        return _fit_linear_versions(equation, cap, coeff_calc, coeff_args, host, host_args, intercept)
+        return call_with_context(_fit_linear_versions, context, equation, cap, coeff_calc, coeff_args,
+                                 host, host_args, intercept)
     terms = tuple(map(_term_key, equation.structure))
     key = (equation.main_var_to_explain, equation.target_idx, terms, cap, intercept)
     if key in cache:
         cache.move_to_end(key)
         _loop_stats.record('SoEqRPS.plain.fit_reused', 1, 1)
-        return [entry.restore(equation, coeff_calc, coeff_args, host) for entry in cache[key]]
-    versions = _fit_linear_versions(equation, cap, coeff_calc, coeff_args, host, host_args, intercept)
+        return [call_with_context(entry.restore, context, equation, coeff_calc, coeff_args, host)
+                for entry in cache[key]]
+    versions = call_with_context(_fit_linear_versions, context, equation, cap, coeff_calc, coeff_args,
+                                 host, host_args, intercept)
     positions = {term: i for i, term in enumerate(terms)}
     entries = []
     for version in versions:
@@ -488,16 +548,16 @@ def _linear_versions(equation, cap, coeff_calc, coeff_args, host, host_args, int
     return versions
 
 
-def _fit_linear_versions(equation, cap, coeff_calc, coeff_args, host, host_args, intercept=None) -> list:
+@fit_context_entry
+def _fit_linear_versions(equation, cap, coeff_calc, coeff_args, host, host_args,
+                         intercept=None, *, context=None) -> list:
     """The fitted versions of ``equation`` -- S, and S+{1} when the cap leaves
     room for the constant -- that the fitness host accepts, minus one the other
     dominates. Each is a fitted, pruned and scored copy, built exactly as
-    ``right_part_selection._equation_variants`` builds a support. S is every
+    ``system_target_selection._equation_variants`` builds a support. S is every
     term but the target, less the terms ``invariant_terms='refuse'`` refuses
     (:mod:`epde.operators.common.invariant_terms`): left out of S, they drop
     with the version's zero terms."""
-    from epde.operators.common.right_part_selection import (
-        _pruned_to_reducible, _subset_rank_deficient, _subset_reducible)
     from epde.operators.common.subset_selection import (
         store_fit, subset_table, support_scores, trajectory_gram)
     from epde.operators.common.objectives import LOSS_NAN_VAL
@@ -511,10 +571,13 @@ def _fit_linear_versions(equation, cap, coeff_calc, coeff_args, host, host_args,
     gram_mode = cfg.objectives.gram_mode
     discrepancy = cfg.objectives.discrepancy_metric
     amp_cap = cfg.search_space.rps_amplification_cap
-    gfuncs = global_var.samples_manager.row_weights(slot_of(equation), 'dm')
-    shapes = global_var.samples_manager.row_shapes(slot_of(equation))
+    context = resolve_context(context)
+    row_source = context if context is not None else global_var.samples_manager
+    slot = slot_of(equation, context)
+    gfuncs = row_source.row_weights(slot, 'dm')
+    shapes = row_source.row_shapes(slot)
 
-    target, features = equation.evaluate()
+    target, features = call_with_context(equation.evaluate, context)
     if features is None:
         return []
     joint = joint_enabled(len(target))
@@ -536,7 +599,7 @@ def _fit_linear_versions(equation, cap, coeff_calc, coeff_args, host, host_args,
     feature_terms = [term for i, term in enumerate(equation.structure) if i != equation.target_idx]
     # system_rps_params['invariant_terms']='refuse': a term an exact invariant of the variables makes redundant
     # stays out of the support, so the fitted version drops it (invariant_terms; every column under 'keep').
-    refused = invariant_terms.refused(equation, feature_terms)
+    refused = call_with_context(invariant_terms.refused, context, equation, feature_terms)
     cols = [j for j in range(p) if not refused[j]]
     if not cols:
         return []
@@ -555,7 +618,7 @@ def _fit_linear_versions(equation, cap, coeff_calc, coeff_args, host, host_args,
         if joint:
             continue
         gram = trajectory_gram(None, X, y, sw, shapes[key], gram_mode,
-                               equation.main_var_to_explain, key)
+                               equation.main_var_to_explain, key, context=context, equation=equation)
         # The table's own solve gives each version's coefficients (what
         # ``subset_coefficients`` would solve again, byte for byte).
         disc_tab, amp_tab, _, coef_tab = subset_table(X, y, sw, discrepancy=discrepancy, subsets=masks,
@@ -564,10 +627,7 @@ def _fit_linear_versions(equation, cap, coeff_calc, coeff_args, host, host_args,
     if not joint:
         disc = np.mean([s[5] for s in samples], axis=0)
         amp = np.mean([s[6] for s in samples], axis=0)
-        X0 = finite[0][1]
-        norms = np.linalg.norm(X0, axis=0)
-        unit_cols = X0 / np.where(norms > 0, norms, 1.0)
-        unit_constant = np.full(X0.shape[0], 1.0 / np.sqrt(X0.shape[0]))
+        separate_rank = SeparateFitRank(finite)
 
     work_target = equation.target
 
@@ -577,10 +637,8 @@ def _fit_linear_versions(equation, cap, coeff_calc, coeff_args, host, host_args,
         with_constant = bool((S >> p) & 1)
         if not np.isfinite(disc[position]) or (amp_cap is not None and amp[position] > amp_cap):
             continue
-        rank_bad = (not full_rank[position] if joint else
-                    any(norms[j] == 0 for j in cols)
-                    or _subset_rank_deficient(unit_cols, unit_constant, cols, with_constant))
-        if rank_bad or _subset_reducible(work_target, feature_terms, cols, with_constant):
+        identifiable = full_rank[position] if joint else separate_rank.accepts(cols, with_constant)
+        if not identifiable or _subset_reducible(work_target, feature_terms, cols, with_constant):
             continue
         coefs, sw_weights, vc_scores = [], {}, {}
         for key, X, y, sw, gram, disc_tab, amp_tab, coef_tab in samples:
@@ -591,26 +649,31 @@ def _fit_linear_versions(equation, cap, coeff_calc, coeff_args, host, host_args,
         # The same structure and target: the parent's evaluate() memo serves
         # the variant until a prune wipes it -- read-only, as the variant may
         # only read it.
-        variant._eval_cache = {tgt: _read_only(result) for tgt, result in equation._eval_cache.items()}
+        variant._eval_cache = {
+            generation: {target: _read_only(result) for target, result in memo.items()}
+            for generation, memo in equation._eval_cache.items()
+        }
         # Reuse the screened joint coefficients. Fitness scores the shared support on each grid.
         weights = (shared_coefficients[position].copy() if joint else
                    np.mean(np.stack(coefs, axis=1), axis=1))
         store_fit(variant, weights, sw_weights, vc_scores)
-        coeff_calc.apply(variant, coeff_args)
+        call_with_context(coeff_calc.apply, context, variant, coeff_args)
         variant.remove_zero_terms()
         # A version the candidate rules refuse, or one solved for a member of a
         # product-rule pair (product_rule_decline), is not built.
-        if _pruned_to_reducible(variant) or declines(variant, decline):
+        if call_with_context(_pruned_to_reducible, context, variant) or declines(variant, decline):
             continue
-        host.apply(variant, host_args)
+        call_with_context(host.apply, context, variant, host_args)
         _loop_stats.record('SoEqRPS.plain.fit', 1, 1)
         if variant.fitness_value is None or variant.fitness_value >= LOSS_NAN_VAL:
             continue
-        # The host caps an infinite instability at the largest float, where the
-        # assignment mode's table keeps inf and refuses the subset.
-        if inst_attr is not None and not (np.isfinite(getattr(variant, inst_attr))
-                                          and getattr(variant, inst_attr) < np.finfo(float).max):
-            continue
+        # The aggregate cap can hide a finite trade-off on another recording.
+        if inst_attr is not None:
+            instability = getattr(variant, inst_attr)
+            if not np.isfinite(instability) or (instability == np.finfo(float).max
+                    and cfg.objectives.multisample_discrepancy != 'per_record'):
+                continue
+        stamp_fit(variant, mode='plain', context=context)
         variant.right_part_selected = True
         versions.append(variant)
 
@@ -620,7 +683,8 @@ def _fit_linear_versions(equation, cap, coeff_calc, coeff_args, host, host_args,
 def _pareto_versions(versions, host):
     if len(versions) == 2:
         if active_config().objectives.multisample_discrepancy == 'per_record':
-            a,b = [np.asarray((*v._record_wape, v.coefficients_stability)) for v in versions]
+            from epde.structure.record_objectives import record_objectives
+            a, b = [np.asarray(record_objectives(v)) for v in versions]
             if np.all(a <= b) and np.any(a < b):
                 return [versions[0]]
             if np.all(b <= a) and np.any(b < a):
@@ -634,11 +698,13 @@ def _pareto_versions(versions, host):
     return versions
 
 
-def apply_plain(objective, eq_selector, eq_args) -> None:
+@fit_context_entry
+def apply_plain(objective, eq_selector, eq_args, *, context=None) -> None:
     """Fit every equation of ``objective`` (a SoEq) that needs it, in place.
 
-    1. Targets. An equation that is still fitted keeps its target; the others
-       re-find the term their gene names (:func:`gene_term`), then draw among
+    1. Targets. An equation that is still fitted keeps its target and refits
+       if its recorded data generation changed. The others re-find the term
+       their gene names (:func:`gene_term`), then draw among
        their free own-derivative terms, restoring one when there is none. No
        two equations share a target. The equations claim in the order of
        :func:`_variable_order`.
@@ -656,8 +722,8 @@ def apply_plain(objective, eq_selector, eq_args) -> None:
        :func:`_variable_order`) is marked degenerate, so it is re-rolled; a
        sibling holding one is not handed over.
     """
-    from epde.operators.common.right_part_selection import _mark_unassignable, _related_to_target
-
+    equations = list(objective)
+    validate_fit_identity(equations, search_fit_identity(mode='plain'))
     _, eq_subargs = eq_selector.parse_suboperator_args(arguments=eq_args)
     coeff_calc = eq_selector.suboperators['coeff_calc']
     host = eq_selector.suboperators['fitness_calculation']
@@ -667,15 +733,16 @@ def apply_plain(objective, eq_selector, eq_args) -> None:
     cap = plain_kept_terms_cap(space.equation_terms_max_number)
 
     keys = list(objective.vals.equation_keys)
-    equations = list(objective)
-    rows = current_rows()
+    context = resolve_context(context)
+    generation = context.generation if context is not None else None
+    rows = current_rows(context)
     forward = getattr(rows, 'form', None) == 'forward'
     fitted = [_fitted(eq) for eq in equations]
     degenerate = [False] * len(equations)
     targets = [None] * len(equations)
     taken = set()
     params = plain_params()
-    order, test_order = _variable_order(equations, fitted, params)
+    order, test_order = call_with_context(_variable_order, context, equations, fitted, params)
 
     # 1. Targets: fitted equations first, then the genes, then fresh draws.
     for i in order:
@@ -685,13 +752,14 @@ def apply_plain(objective, eq_selector, eq_args) -> None:
             taken.add(eq.target.factors_labels)
             if getattr(eq, '_plain_genes', None) is None:
                 eq._plain_genes = target_gene(eq.target)
+            fitted[i] = not fit_generation_changed(eq, generation)
         else:
             fitted[i] = False
     for i in order:
         eq = equations[i]
         if targets[i] is not None:
             continue
-        if not _ensure_target(eq, params['plain_target']):
+        if not _ensure_target(eq, params['plain_target'], context=context):
             degenerate[i] = True
             continue
         term = gene_term(eq, taken)
@@ -738,19 +806,23 @@ def apply_plain(objective, eq_selector, eq_args) -> None:
         elif fitted[i]:
             per_equation.append([eq])
         else:
-            per_equation.append(_versions(eq, cap, coeff_calc, coeff_args, host, host_args))
+            per_equation.append(call_with_context(_versions, context, eq, cap, coeff_calc, coeff_args,
+                                                  host, host_args))
     for i, versions in enumerate(per_equation):
         if not versions:
-            _mark_unassignable([equations[i]], host)
+            _mark_unassignable([equations[i]], host, mode='plain', context=context)
             if targets[i] is not None:
                 equations[i]._plain_genes = target_gene(targets[i])
     for key, eq, versions, was_fitted in zip(keys, equations, per_equation, fitted):
         if versions and not was_fitted:
             versions[0].metaparameters = eq.metaparameters
             objective.vals.replace_gene(gene_key=key, value=versions[0])
+    complete = all(per_equation)
+    if complete:
+        candidate_history.fitted(objective, 'plain_primary')
 
     siblings = []
-    if all(per_equation) and any(len(versions) > 1 for versions in per_equation):
+    if complete and any(len(versions) > 1 for versions in per_equation):
         for combo in itertools.product(*[range(len(versions)) for versions in per_equation]):
             if not any(combo):
                 continue
@@ -760,7 +832,9 @@ def apply_plain(objective, eq_selector, eq_args) -> None:
             # is never copied.
             chosen = {key: versions[k] if k else objective.vals[key]
                       for key, versions, k in zip(keys, per_equation, combo)}
-            if redundant_equations([chosen[key] for key in objective.vars_to_describe]):
+            if call_with_context(redundant_equations, context, [chosen[key] for key in objective.vars_to_describe]):
+                if candidate_history.active_history() is not None:
+                    record_rejected_variant(objective, chosen, 'plain_redundant_sibling')
                 continue
             sibling = deepcopy(objective)
             for key, versions, k in zip(keys, per_equation, combo):
@@ -772,8 +846,13 @@ def apply_plain(objective, eq_selector, eq_args) -> None:
         _loop_stats.record('SoEqRPS.plain.siblings', len(siblings), len(siblings))
     # 4. An equation that follows from the others (system_redundancy) is re-rolled like one without a
     #    version; a sibling holding one was not kept above.
-    if all(per_equation):
-        for i in redundant_equations(list(objective), order=test_order):
+    if complete:
+        redundant = call_with_context(redundant_equations, context, list(objective), order=test_order)
+        if redundant:
+            candidate_history.outcome(objective, 'rejected', 'plain_redundant_primary')
+        else:
+            candidate_history.outcome(objective, 'handover', 'plain_primary')
+        for i in redundant:
             _loop_stats.record('SoEqRPS.plain.redundant', 1, 1)
-            _mark_unassignable([objective.vals[keys[i]]], host)
-    _hand_over(objective, siblings)
+            _mark_unassignable([objective.vals[keys[i]]], host, mode='plain', context=context)
+    call_with_context(_hand_over, context, objective, siblings)

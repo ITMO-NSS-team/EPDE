@@ -25,8 +25,10 @@ from epde.operators.common.survival import (_dyadic_slab_edges,
                                             _reference_width,
                                             chi2_centered_scores, chi2_scores,
                                             dyad_t_scores,
+                                            heterogeneity_corrected_scores,
+                                            heterogeneity_raw_corrected_scores,
                                             heterogeneity_raw_scores,
-                                            heterogeneity_scores)
+                                            heterogeneity_scores, row_floor)
 
 GRID = (40, 30)
 N = GRID[0] * GRID[1]
@@ -123,6 +125,46 @@ class TestHetRaw:
         _, Xh, y, w = _hitchhiked()
         assert float(np.max(heterogeneity_raw_scores(
             Xh, y, w, GRID, fit_intercept=False))) > 1.0
+
+
+@pytest.mark.parametrize(('metric', 'legacy', 'corrected'), [
+    ('het_corrected', heterogeneity_scores, heterogeneity_corrected_scores),
+    ('het_raw_corrected', heterogeneity_raw_scores, heterogeneity_raw_corrected_scores),
+])
+def test_corrected_heterogeneity_uses_relative_units(metric, legacy, corrected):
+    t = np.linspace(-1.5, 1.5, 384)
+    X = np.column_stack((np.sin(2 * t), np.cos(3 * t), t + 3., np.ones(len(t))))
+    y = X @ np.array([1.2, -.2, .03, .5]) + .8 * t ** 4
+    weights = .5 + t ** 2
+    weights[::17] = 0.
+    scaled_X = X * np.array([1e-3, 23., -120., 1.])
+    shape = (len(t),)
+
+    with using_config(instability_metric=metric, equation_terms_max_number=7):
+        assert _BASIS_FREE_METRICS[metric] is corrected
+        native = corrected(X, y, weights, shape, fit_intercept=False)
+        scaled = corrected(scaled_X, 3.7 * y, 19. * weights, shape, fit_intercept=False)
+        assert np.any(native > 0.)
+        np.testing.assert_allclose(scaled, native, rtol=1e-7, atol=1e-10)
+        legacy_native = legacy(X, y, weights, shape, fit_intercept=False)
+        legacy_scaled = legacy(scaled_X, 3.7 * y, 19. * weights, shape, fit_intercept=False)
+        assert not np.allclose(legacy_scaled, legacy_native, rtol=1e-6, atol=1e-10)
+
+
+@pytest.mark.parametrize('metric', ('het_corrected', 'het_raw_corrected'))
+def test_corrected_heterogeneity_requires_three_usable_blocks(metric):
+    estimator = _BASIS_FREE_METRICS[metric]
+    shape = (2, 100)
+    assert 'needs 3 blocks' in row_floor(metric, shape, 7)
+    assert row_floor(metric, (3, 100), 7) is None
+    with using_config(instability_metric=metric, equation_terms_max_number=7):
+        x = np.linspace(-1., 1., 200)
+        with pytest.raises(ValueError, match='needs >= 3 blocks'):
+            estimator(x, x ** 2, np.ones(len(x)), shape, fit_intercept=False)
+        weights = np.zeros(len(x))
+        weights[:20] = 1.
+        with pytest.raises(ValueError, match='fewer than 3 usable'):
+            estimator(x, x ** 2, weights, (200,), fit_intercept=False)
 
 
 class TestChi2Centered:

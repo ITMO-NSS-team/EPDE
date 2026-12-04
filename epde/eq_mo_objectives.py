@@ -11,6 +11,7 @@ from functools import partial
 from sklearn.linear_model import LinearRegression
 import epde.globals as global_var
 from epde.interface.search_config import active_config
+from epde.structure.record_objectives import ordered_record_keys, record_objectives
 
 
 def generate_partial(obj_function, equation_key):
@@ -37,6 +38,29 @@ class RecordFitness:
                     raise ValueError("Fitted equation has incomplete per-record discrepancies.")
                 rows.append(scores)
         return tuple(value for recording in zip(*rows) for value in recording)
+
+    def labels(self, variables):
+        return ([dict(metric='wape', trajectory=r, variable=v) for r in self.record_keys for v in variables]
+                + [dict(metric='instability', variable=v) for v in variables])
+
+
+class RecordObjectives:
+    """Coordinates ordered by recording, metric, then chromosome equation slot."""
+    full_vector_dominance = True
+
+    def __init__(self, record_keys):
+        self.record_keys = tuple(ordered_record_keys(record_keys))
+
+    def __call__(self, system):
+        from epde.operators.common.fit_rules import LOSS_NAN_VAL
+        count = len(self.record_keys)
+        rows = [(LOSS_NAN_VAL,) * (2 * count) if eq.fitness_value >= LOSS_NAN_VAL
+                else record_objectives(eq, count) for eq in system.vals]
+        return tuple(value for coordinate in zip(*rows) for value in coordinate)
+
+    def labels(self, variables):
+        return [dict(metric=metric, trajectory=r, variable=v) for r in self.record_keys
+                for metric in ('wape', 'instability') for v in variables]
 
 
 def equation_fitness(system, equation_key = None):
@@ -211,6 +235,7 @@ def _mirror_ideal_values():
 
     equation_fitness.ideal_value = Discrepancy.ideal_value
     equation_terms_stability.ideal_value = Instability.ideal_value
+    RecordObjectives.ideal_values = (Discrepancy.ideal_value, Instability.ideal_value)
     for reader in (equation_complexity, equation_complexity_by_factors,
                    equation_complexity_by_terms):
         reader.ideal_value = Complexity.ideal_value
@@ -231,6 +256,9 @@ def objective_ideal_values(obj_funs):
     """
     values = []
     for reader in obj_funs:
+        if hasattr(reader, 'ideal_values'):
+            values.extend(reader.ideal_values)
+            continue
         ideal = getattr(reader, 'ideal_value', None)
         if ideal is None:
             return None

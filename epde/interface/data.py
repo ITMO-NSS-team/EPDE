@@ -161,7 +161,6 @@ def read_trajectories_csv(path, *, coordinates, fields, trajectory_id=None,
 
 def attach_inputs(search, data, families, order):
     """Adapt independent observations to the existing trajectory evaluator."""
-    from epde.cache.cache_refactored import Cache
     from epde.interface.prepared_tokens import CacheStoredTokens
     from epde.structure.domain import Trajectory
     import epde.globals as runtime
@@ -174,9 +173,7 @@ def attach_inputs(search, data, families, order):
         # tensors and cached coordinate grids belong to the first search.
         from epde.interface.search_config import active_config
         search._check_evaluation_lattice(samples, active_config().search_space)
-        runtime.grid_cache = Cache()
-        runtime.tensor_cache = Cache()
-        search._cache_mem_set = False
+        search._reset_input_caches()
         domains, rebound = {}, []
         for sample in samples:
             source = sample._domain
@@ -221,9 +218,7 @@ def attach_inputs(search, data, families, order):
         stored[label] = family
     # Old trajectories keep their own grid cache. Reusing an ID in a new
     # request must not replace their coordinates or read stale ones.
-    runtime.grid_cache = Cache()
-    runtime.tensor_cache = Cache()
-    search._cache_mem_set = False
+    search._reset_input_caches()
     trajectories = []
     for key, d in zip(ids, data):
         tensors = {}

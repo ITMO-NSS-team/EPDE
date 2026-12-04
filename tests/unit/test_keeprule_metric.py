@@ -187,7 +187,7 @@ def _stub_scores(monkeypatch, feature_scores, intercept_score):
     full = np.append(np.asarray(feature_scores, dtype=float), intercept_score)
 
     def scores(self, metric, gram_setup, weights, X, y, sw, grid_shape,
-               active_mask, n_features):
+               active_mask, n_features, *, context=None):
         return full[active_mask]
 
     monkeypatch.setattr(PhysicsInformedLasso, '_keep_rule_scores', scores)

@@ -16,8 +16,8 @@ grids=None)``, and not one of the three described its own behaviour:
 * ``grids`` could not be passed at all -- ``Term.evaluate`` raises
   ``NotImplementedError`` for any non-``None`` value.
 
-Now: ``evaluate(*, active_only=False) -> (target, features)`` and a separate
-``residual(*, active_only=False)``. These tests pin the new contract, the
+Now: ``evaluate(*, active_only=False, context=None) -> (target, features)`` and a separate
+``residual(*, active_only=False, context=None)``. These tests pin the contract, the
 column selection behind ``active_only``, the memoization policy, and the four
 arithmetic defects the old residual branch carried.
 """
@@ -81,10 +81,11 @@ def _columns(eq, key=0):
 
 class TestTheSignatureNamesWhatItDoes:
 
-    def test_active_only_is_the_only_parameter(self):
+    def test_evaluate_accepts_the_column_set_and_context(self):
         params = inspect.signature(Equation.evaluate).parameters
-        assert list(params) == ['self', 'active_only']
+        assert list(params) == ['self', 'active_only', 'context']
         assert params['active_only'].default is False
+        assert params['context'].default is None
 
     def test_it_is_keyword_only(self):
         """``logger.py`` called ``evaluate(False, True)`` positionally, which
@@ -92,6 +93,7 @@ class TestTheSignatureNamesWhatItDoes:
         only makes that spelling impossible rather than merely wrong."""
         params = inspect.signature(Equation.evaluate).parameters
         assert params['active_only'].kind is inspect.Parameter.KEYWORD_ONLY
+        assert params['context'].kind is inspect.Parameter.KEYWORD_ONLY
 
     @pytest.mark.parametrize('name', ['normalize', 'return_val', 'grids'])
     def test_the_old_parameters_are_gone(self, name):
@@ -109,8 +111,9 @@ class TestTheSignatureNamesWhatItDoes:
 
     def test_residual_mirrors_the_flag(self):
         params = inspect.signature(Equation.residual).parameters
-        assert list(params) == ['self', 'active_only']
+        assert list(params) == ['self', 'active_only', 'context']
         assert params['active_only'].kind is inspect.Parameter.KEYWORD_ONLY
+        assert params['context'].kind is inspect.Parameter.KEYWORD_ONLY
 
 
 class TestColumnSelection:
@@ -182,7 +185,8 @@ class TestTheMemoizationPolicy:
     def test_the_key_is_the_target_index(self):
         eq = _equation([2.0, -1.0], target_pos=1)
         eq.evaluate()
-        assert set(eq._eval_cache) == {eq.target_idx} == {1}
+        [cached_columns] = eq._eval_cache.values()
+        assert set(cached_columns) == {eq.target_idx} == {1}
 
     def test_the_narrow_branch_is_never_cached(self):
         eq = _equation([2.0, -1.0])
@@ -201,7 +205,14 @@ class TestTheMemoizationPolicy:
         eq.evaluate()
         eq.target_idx = 2
         eq.evaluate()
-        assert set(eq._eval_cache) == {0, 2}
+        [cached_columns] = eq._eval_cache.values()
+        assert set(cached_columns) == {0, 2}
+
+    def test_legacy_memo_without_a_generation_is_rebuilt(self):
+        eq = _equation([2.0, -1.0])
+        eq._eval_cache = {eq.target_idx: ('old targets', 'old features')}
+        targets, _ = eq.evaluate()
+        np.testing.assert_array_equal(targets[0], eq.target.values[0])
 
     def test_a_structural_mutation_drops_it(self):
         eq = _equation([2.0, -1.0])

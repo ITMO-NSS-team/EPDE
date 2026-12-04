@@ -101,8 +101,7 @@ def _nudge(equation, term) -> bool:
     multiplier = active_config().evolution.operators.get(
         'TermParameterMutation', {}).get('multiplier', 0.1)
     before = factor.params.copy()
-    # A step inside the parameter's equality bucket names the same factor (and
-    # the same cached column), so only a step that changes the label counts.
+    # A nudge must reach a different structural bucket to count as a search move.
     before_label = factor.structural_label
     for _ in range(MAX_NUDGE_RETRIES):
         params = before.copy()

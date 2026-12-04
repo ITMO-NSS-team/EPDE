@@ -26,7 +26,7 @@ here:
 import numpy as np
 import pytest
 
-import epde.operators.common.right_part_selection as rps
+import epde.operators.common.system_target_selection as rps
 from epde.interface.search_config import (ASSIGNMENT_MAX_SUBSETS, assignment_subset_count,
                                           check_rps_params, load_search_config,
                                           resolve_rps_params)

@@ -568,9 +568,10 @@ class TermCrossover(CompoundOperator):
         self._tags = {'crossover', 'term level', 'exploration', 'no suboperators', 'standard'}
 
 
-def get_basic_variation(variation_params : dict = {}):
+def get_basic_variation(variation_params : dict = {}, *, operator_defaults=None):
     # TODO: generalize initiation with test runs and simultaneous parameter and object initiation.
-    add_kwarg_to_operator = partial(add_base_param_to_operator, target_dict = variation_params)    
+    add_kwarg_to_operator = partial(
+        add_base_param_to_operator, target_dict=variation_params, operator_defaults=operator_defaults)
 
     term_param_crossover = TermParamCrossover(['term_param_proportion'])
     add_kwarg_to_operator(operator = term_param_crossover)

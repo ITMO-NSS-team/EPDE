@@ -4,6 +4,7 @@ import numpy as np
 from epde.interface.search_config import check_forward_preprocessor, target_axes_of
 from epde.preprocessing import weak_form as wf
 from epde.preprocessing.deriv_calculators import _central4, _five_point_applies
+from epde.structure.evaluation_rows import accepts_context
 from epde.structure.weak_rows import (
     WindowRows, _inner_evaluator, _is_data_family, _param, axes_of,
     check_families, choose_slot_window, product_library, selection_library,
@@ -113,12 +114,13 @@ class ForwardRows(WindowRows):
                                  and not symbolic.opaque):
             raise ValueError('A forward increment can occur only as the target of its own field.')
 
-    def _opaque_values(self, factor, key):
+    @accepts_context
+    def _opaque_values(self, factor, key, *, context=None):
         # Evaluate supplied tensors and coordinate functions on their declared full grid.
         if factor.status.get('available_at_origin') is not True:
             raise ValueError(f'Forward predictor {factor.label!r} must declare available_at_origin=True.')
         shape, region = self.domains[key]
-        values = super()._opaque_values(factor, key, shape)
+        values = super()._opaque_values(factor, key, shape, context=context)
         return values[region][self.fields[key].origins]
 
 

@@ -253,7 +253,7 @@ class TestNoExitFallback:
         sweep -- no outer-loop retries, no fallback probe, no exit refit -- with
         the first derivative-carrying term as its placeholder target, which
         the stamp keeps off every front."""
-        import epde.operators.common.right_part_selection as rps
+        import epde.operators.common.equation_target_selection as rps
         eq_u = _translated_u_equation(uv_pool, self._EXIT_TEXT)
         before = list(eq_u.structure)
         fits = _stub_fit(monkeypatch, {'now': True})

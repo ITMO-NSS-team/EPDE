@@ -232,3 +232,120 @@ class TestNonDerivativeFactorsCarryTheirSample:
         assert not [line for line in code if 'evaluate(grids=grid_arg)[-1]' in line]
         assert 'sample_key' in inspect.signature(
             SystemSolverInterface._term_solver_form).parameters
+
+
+@pytest.fixture(scope='module')
+def prediction_records():
+    from epde.interface.equation_translator import translate_equation
+
+    records = {}
+    for key, n, offset in [('A', 100, 0), ('B', 121, 3)]:
+        t = np.linspace(offset, offset + 9, n)
+        records[key] = epde.TrajectoryData({'t': t}, {'u': offset + np.sin(t), 'v': t ** 2},
+                                           external_inputs={'f': offset + np.cos(t)}, trajectory_id=key)
+    with epde.EpdeSearch(default_preprocessor_type='FD', boundary_width=2, population_size=4,
+                         training_epochs=1, equation_terms_max_number=2, memory_for_cache=2,
+                         verbose_params={'show_iter_idx': False}) as search:
+        search.fit(list(records.values()), max_deriv_order=(2,), additional_tokens=[
+            epde.GridTokens(['x_0'], dimensionality=0)])
+        system = translate_equation({
+            'u': '2.0 * f{power: 1.0} + 0.0 = d^2u/dx0^2{power: 1.0}',
+            'v': '3.0 * x_0{power: 1.0, dim: 0.0} + 0.0 = dv/dx0{power: 1.0}',
+        }, search.pool, all_vars=['u', 'v'])
+        yield search, system, records
+
+
+def _prediction_inputs(monkeypatch):
+    from epde.integrate.pinn_integration import SolverAdapter
+
+    def capture(self, equations, domain, boundary_conditions, **kwargs):
+        return (dict(equations), domain.build('NN').cpu().numpy().ravel(),
+                boundary_conditions.conditions_lst)
+
+    monkeypatch.setattr(SolverAdapter, 'solve', capture)
+
+
+@pytest.mark.parametrize('arguments, expected', [({}, 'A'), ({'sample_key': 'A'}, 'A'),
+                                                 ({'sample_key': 'B'}, 'B')])
+def test_prediction_uses_one_record_after_cache_release(prediction_records, monkeypatch, arguments, expected):
+    search, system, records = prediction_records
+    _prediction_inputs(monkeypatch)
+    assert not any(search.tensor_cache.memory_default.values())
+    equations, points, boundaries = search.predict(system, **arguments)
+    record = records[expected]
+    t = record.coordinates['t']
+    np.testing.assert_allclose(points, t, rtol=1e-6)
+    for slot, term, values in [('u', 'f', 2 * record.external_inputs['f']), ('v', 'x_0', 3 * t)]:
+        coeff, = [v['coeff'] for k, v in equations[slot].items() if k.startswith(term + '{')]
+        np.testing.assert_allclose(coeff.numpy().ravel(), values, rtol=1e-6)
+    by_variable = {v: [(c['bnd'].item(), c['bval'].item()) for c in boundaries if v in c['bop']]
+                   for v in record.fields}
+    for variable, indices in [('u', [0, -1]), ('v', [0])]:
+        np.testing.assert_allclose(by_variable[variable],
+                                   np.column_stack((t[indices], record.fields[variable][indices])), rtol=1e-6)
+
+
+def test_explicit_prediction_grid_and_boundary_data(prediction_records, monkeypatch):
+    search, system, records = prediction_records
+    _prediction_inputs(monkeypatch)
+    record = records['B']
+    subset = slice(5, 95, 2)
+    grid = record.coordinates['t'][subset]
+    data = {'u': 100 + grid, 'v': 200 - grid}
+    equations, points, boundaries = search.predict(system, sample_key='B', grid=[grid], data=data)
+    np.testing.assert_allclose(points, grid, rtol=1e-6)
+    coeff, = [v['coeff'] for k, v in equations['u'].items() if k.startswith('f{')]
+    np.testing.assert_allclose(coeff.numpy().ravel(), 2 * record.external_inputs['f'][subset], rtol=1e-6)
+    np.testing.assert_allclose([c['bval'].item() for c in boundaries if 'u' in c['bop']],
+                               data['u'][[0, -1]], rtol=1e-6)
+    np.testing.assert_allclose([c['bval'].item() for c in boundaries if 'v' in c['bop']],
+                               data['v'][:1], rtol=1e-6)
+    with pytest.raises(KeyError, match='missing'):
+        search.predict(system, sample_key='missing', grid=[grid], data=data)
+
+
+def test_native_prediction_runs_on_both_records(prediction_records):
+    search, system, records = prediction_records
+    for key, record in records.items():
+        loss, model = search.predict(system, sample_key=key, use_cache=False,
+                                     training_params={'epochs': 2, 'save_model': False})
+        assert torch.isfinite(torch.as_tensor(loss)).all()
+        grid = torch.tensor(record.coordinates['t'], dtype=torch.float32).reshape(-1, 1)
+        with torch.no_grad():
+            predicted = model(grid)
+        assert predicted.shape == (len(grid), len(record.fields))
+        assert torch.isfinite(predicted).all()
+
+
+def test_implicit_boundary_values_follow_coordinates_on_a_subgrid(monkeypatch):
+    from epde.interface.equation_translator import translate_equation
+
+    t, x = np.arange(11.), np.arange(13.) + 7
+    tt, xx = np.meshgrid(t, x, indexing='ij')
+    field = 3 * tt ** 2 + xx ** 3
+    record = epde.TrajectoryData({'t': t, 'x': x}, {'u': field}, trajectory_id='mesh')
+    with epde.EpdeSearch(default_preprocessor_type='FD', boundary_width=1, memory_for_cache=2) as search:
+        search.create_pool(record, max_deriv_order=(1, 2))
+        pde = translate_equation('1.0 * d^2u/dx1^2{power: 1.0} + 0.0 = du/dx0{power: 1.0}',
+                                 search.pool, all_vars=['u'])
+        _prediction_inputs(monkeypatch)
+        grid = [axis[2:9:2, 1:11:3] for axis in (tt, xx)]
+        _, _, boundaries = search.predict(pde, sample_key='mesh', grid=grid)
+        assert len(boundaries) == 3
+        for condition, face in zip(boundaries, (np.s_[0, :], np.s_[:, 0], np.s_[:, -1])):
+            coords = np.column_stack([axis[face] for axis in grid])
+            np.testing.assert_array_equal(condition['bnd'].numpy(), coords)
+            np.testing.assert_array_equal(condition['bval'].numpy().ravel(), 3 * coords[:, 0] ** 2 + coords[:, 1] ** 3)
+
+        shifted = [grid[0] + 30, grid[1]]
+        with pytest.raises(ValueError, match='no observed values'):
+            search.predict(pde, sample_key='mesh', grid=shifted)
+        _, _, explicit = search.predict(pde, sample_key='mesh', grid=shifted,
+                                        data={'u': np.full(shifted[0].shape, 17.)})
+        assert all((condition['bval'] == 17).all() for condition in explicit)
+        given = dict(bnd_loc=torch.tensor([[41., 9.]]), bnd_val=torch.tensor([[73.]]),
+                     bnd_op={'u': {'coeff': 1., 'term': [None], 'pow': 1, 'var': 0}})
+        _, _, supplied = search.predict(pde, sample_key='mesh', grid=shifted, boundary_conditions=[given])
+        assert len(supplied) == 1
+        torch.testing.assert_close(supplied[0]['bnd'], given['bnd_loc'])
+        torch.testing.assert_close(supplied[0]['bval'], given['bnd_val'])

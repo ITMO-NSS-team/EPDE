@@ -8,6 +8,9 @@ from scipy.optimize import least_squares
 from scipy.signal import find_peaks
 
 from epde.preprocessing import weak_form as wf
+from epde.structure.evaluation_rows import (
+    accepts_context, call_with_context, fit_context_entry, resolve_context, term_value_key,
+)
 from epde.structure.weak_rows import weak_term, _param
 
 
@@ -19,7 +22,7 @@ def fitted_factors(term):
 def frequency_structure(term):
     """The term identity with each fitted frequency replaced by its free coordinate."""
     return tuple(sorted((('tone', f.label, _param(f, 'dim'), _param(f, 'power'))
-                         if f.status.get('fit_frequencies') else ('fixed', f.structural_label))
+                         if f.status.get('fit_frequencies') else ('fixed', f.cache_label, f.ftype))
                         for f in term.structure))
 
 
@@ -88,7 +91,7 @@ class ToneColumn:
     A term with an opaque factor has no integration-by-parts reductions. Collapse
     axes without a tone once. Pure trigonometric products are separable.
     """
-    def __init__(self, rows, key, slot, term, *, tones=None):
+    def __init__(self, rows, key, slot, term, *, tones=None, context=None):
         fields = rows.fields[key]
         plan = rows._plan(key, slot)
         tones = fitted_factors(term) if tones is None else tones
@@ -100,7 +103,7 @@ class ToneColumn:
         if symbolic.data or any(symbolic.coords) or fixed:
             base = fields.point(symbolic.data, symbolic.coords)
             for f in fixed:
-                base = base * rows._opaque_values(f, key)
+                base = base * call_with_context(rows._opaque_values, context, f, key)
             self.base = wf._crop(base, plan.cut)
         self.shape = plan.shape
         self.axes = [a[c:len(a)-c] for a, c in zip(fields.axes, plan.cut)]
@@ -333,14 +336,17 @@ def project_frequencies(samples, axes, upper, subcycle, spectral, intercept, cou
     return optimum
 
 
-def fit_support(equation, kept, intercept, rows):
+@fit_context_entry
+def fit_support(equation, kept, intercept, rows, *, context=None):
     """A fitted copy for this intercept state. Only accepted frequencies enter native caches."""
+    context = resolve_context(context)
     kept = sorted(kept, key=lambda j: frequency_structure(equation.structure[j]))
     terms = [equation.structure[j] for j in kept]
     slot = equation.main_var_to_explain
-    key = (slot, equation.target.factors_labels, tuple(map(frequency_structure, terms)), intercept)
+    key = (slot, term_value_key(equation.target), tuple(map(frequency_structure, terms)), intercept)
     if key not in rows.frequency_fits:
-        rows.frequency_fits[key] = _fit_values(rows, equation.target, slot, terms, intercept)
+        rows.frequency_fits[key] = call_with_context(
+            _fit_values, context, rows, equation.target, slot, terms, intercept)
     best = rows.frequency_fits[key]
     if best is None:
         return None
@@ -358,23 +364,25 @@ def fit_support(equation, kept, intercept, rows):
     return variant
 
 
-def _fit_values(rows, target_term, slot, terms, intercept):
+@accepts_context
+def _fit_values(rows, target_term, slot, terms, intercept, *, context=None):
     tones = [fitted_factors(term) for term in terms]
     factors = list(chain.from_iterable(tones))
     axes = [int(_param(f, 'dim')) for f in factors]
     from epde.operators.common.multisample import fit_row_weights, joint_enabled
     joint = joint_enabled(len(rows.keys))
     samples, starts, low, upper, row_periods = [], [], [], [], []
-    target = rows.columns(target_term, slot)
+    target = call_with_context(rows.columns, context, target_term, slot)
     weights = rows.weights(slot)
-    fixed = [None if fs else rows.columns(t, slot) for t, fs in zip(terms, tones)]
+    fixed = [None if fs else call_with_context(rows.columns, context, t, slot)
+             for t, fs in zip(terms, tones)]
     for key in rows.keys:
         y = target[key]
         columns = []
         index = 0
         for term, fs, known in zip(terms, tones, fixed):
             if fs:
-                cols = ToneColumn(rows, key, slot, term)
+                cols = ToneColumn(rows, key, slot, term, context=context)
                 if cols.base is not None and not np.all(np.isfinite(cols.base)):
                     return None
                 columns.append((cols, slice(index, index+len(fs))))

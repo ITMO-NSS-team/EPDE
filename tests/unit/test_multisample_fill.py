@@ -73,3 +73,37 @@ def test_fill_accepts_a_tuple_as_the_id_of_one_record():
         assert any(term.name == 'u{power: 1.0}' for term in equation.structure)
     finally:
         search.close()
+
+
+def test_fill_gram_lifetime_across_two_live_searches():
+    def bind(search, offset):
+        t = np.linspace(0, 9, 100)
+        search.create_pool(epde.TrajectoryData({'t': t}, {'u': offset + np.sin(t)}))
+        return epde.translate_equation('1.0 * u{power: 1.0} + 0.0 = du/dx0{power: 1.0}',
+                                       search.pool, all_vars=['u']).vals['u']
+
+    def gram(equation, context):
+        weights = context.row_weights(None)[0].reshape(-1)
+        return fill_prune.gram_store(equation, (0,), weights, None, context=context)
+
+    options = dict(default_preprocessor_type='FD', boundary_width=2, system_rps_mode='plain')
+    with epde.EpdeSearch(**options) as first, epde.EpdeSearch(**options) as second:
+        eq_a, eq_b = bind(first, 0), bind(second, 2)
+        a, b = first._evaluation_context, second._evaluation_context
+        ga, gb = gram(eq_a, a), gram(eq_b, b)
+        assert ga is not gb and not np.allclose(ga['Gn'], gb['Gn'])
+        assert gram(eq_a, a) is ga and gram(eq_b, b) is gb
+        for context in (a, b):
+            with pytest.warns(global_var.EPDEUsageWarning, match='example'):
+                fill_prune._warn_once(context, 'test', 'example')
+        old_term = ga['lib'][0]
+        a.replace_rows(None)
+        assert not a.fill_prune.stores and a.fill_prune.warned == {'test'}
+        rebuilt = gram(eq_a, a)
+        assert rebuilt is not ga and rebuilt['lib'][0] is old_term
+        eq_a = bind(first, 3)
+        assert not a.fill_prune.library and not a.fill_prune.stores and not a.fill_prune.warned
+        assert gram(eq_a, a)['lib'][0] is not old_term
+        first.close()
+        assert not a.fill_prune.library and not a.fill_prune.stores
+        assert gram(eq_b, b) is gb and b.fill_prune.warned == {'test'}

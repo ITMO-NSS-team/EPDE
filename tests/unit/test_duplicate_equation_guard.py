@@ -22,7 +22,6 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-import epde.operators.common.right_part_selection as rps
 from epde.operators.common.right_part_selection import (
     _break_equation_duplication, _equations_share_active_structure)
 
@@ -145,7 +144,9 @@ def _names(eq):
 @pytest.fixture
 def no_target_rule(monkeypatch):
     """Switch the target-term rule off, so the guard is the only repair."""
-    monkeypatch.setattr(rps, '_carries_target_of', lambda owner, carrier: False)
+    from epde.operators.common import system_target_selection
+
+    monkeypatch.setattr(system_target_selection, '_carries_target_of', lambda owner, carrier: False)
 
 
 # ---------------------------------------------------------------------------
@@ -318,14 +319,16 @@ class TestTheGuard:
                          {'u': f'0.3 * {V_TOKEN} + 0.0 = {DU}',
                           'v': f'0.7 * {U_TOKEN} + 0.0 = {DV}'},
                          {'u': [0.3, 0.0], 'v': [0.7, 0.0]})
-        stock = rps._equations_share_active_structure
+        from epde.operators.common import system_target_selection
+
+        stock = system_target_selection._equations_share_active_structure
         scans = []
 
         def counting(eq_a, eq_b):
             scans.append((eq_a.main_var_to_explain, eq_b.main_var_to_explain))
             return stock(eq_a, eq_b)
 
-        monkeypatch.setattr(rps, '_equations_share_active_structure', counting)
+        monkeypatch.setattr(system_target_selection, '_equations_share_active_structure', counting)
         selector, inner = _soeq_selector()
         messages = _run(selector, system)
 

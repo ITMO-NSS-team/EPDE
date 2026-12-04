@@ -3,10 +3,11 @@
 
 import numpy as np
 import inspect
+from copy import deepcopy
 from typing import Callable, Union, Dict, Tuple, Any, Hashable
 
 from functools import wraps
-from epde.operators.utils.default_parameter_loader import EvolutionaryParams
+from epde.interface.search_config import active_config
 
 from epde.structure.main_structures import Term, Equation, SoEq
 from epde.structure.encoding import Gene, Chromosome
@@ -27,11 +28,15 @@ def checkDicts(*args, suppressed=False) -> None:
     assert all(arg.keys() == args[0].keys() for arg in args[1:]), 'Mismatching trajectory IDs'
 
 
-def add_base_param_to_operator(operator, target_dict):
-    params_container = EvolutionaryParams()
-    for param_key, param_value in params_container.get_default_params_for_operator(operator.key).items():
-        operator.params[param_key] = target_dict[param_key] if param_key in target_dict.keys(
-        ) else param_value
+def add_base_param_to_operator(operator, target_dict, *, operator_defaults=None):
+    """Install this operator's resolved parameters, giving direct builder overrides precedence."""
+    if operator_defaults is None:
+        operator_defaults = active_config().evolution.operators
+    if operator.key not in operator_defaults:
+        raise KeyError(f'No operator defaults configured for {operator.key!r}')
+    for name, value in operator_defaults[operator.key].items():
+        operator.params[name] = deepcopy(target_dict.get(name, value))
+
 
 def dictZerosLike(ref: Union[Dict[Hashable, np.ndarray], np.ndarray], dim: int = 0) \
         -> Union[Dict[Hashable, np.ndarray], np.ndarray]:

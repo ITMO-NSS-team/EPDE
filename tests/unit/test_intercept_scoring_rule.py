@@ -102,6 +102,30 @@ def _objective(metric, X, y, intercept):
         return Instability().compute(_Eq({0: X}, {0: y}, intercept), _ctx())
 
 
+@pytest.mark.parametrize('metric', [*BASIS_FREE, 'cv', 'vcoef'])
+def test_record_coordinates_match_independent_instability_evaluations(metric):
+    X, y, _ = _library(**_RULE_ONE_LIBRARY)
+    fields = {'later': X, 7: X}
+    targets = {'later': y + np.sin(_fields()[0]), 7: y}
+    eq = _Eq(fields, targets, intercept=True)
+    with using_config(instability_metric=metric, engine='nsga2', multisample_discrepancy='per_record'):
+        measured = Instability().compute(eq, _ctx(fields))
+    with using_config(instability_metric=metric):
+        separate = [Instability().compute(_Eq({k: fields[k]}, {k: targets[k]}, True), _ctx([k]))
+                    for k in (7, 'later')]
+    np.testing.assert_equal(eq._record_instability, separate)
+    assert measured == (CAP if CAP in separate else np.mean(separate))
+
+
+def test_cached_missing_record_score_occupies_its_own_coordinate():
+    X, y, _ = _library()
+    eq = _Eq({2: X, 1: X}, {2: y, 1: y}, intercept=False)
+    eq._cached_vc_score = {2: np.array([0.25, 0.5])}
+    with using_config(instability_metric='vcoef', engine='nsga2', multisample_discrepancy='per_record'):
+        assert Instability().compute(eq, _ctx((2, 1))) == .75
+        assert eq._record_instability == (CAP, .75)
+
+
 # --------------------------------------------------------------------------- #
 #  Rule 1 on the basis-free estimators                                         #
 # --------------------------------------------------------------------------- #

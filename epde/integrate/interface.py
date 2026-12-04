@@ -4,12 +4,28 @@ from functools import singledispatchmethod
 import numpy as np
 import torch
 
-from epde.evaluators import simple_function_evaluator
+from epde.evaluators import CustomEvaluator, simple_function_evaluator
 from epde.structure.main_structures import SoEq
 import epde.globals as global_var
 
 def make_eval_func(eval_func, eval_func_kwargs):
     return lambda *args: eval_func(*args, **eval_func_kwargs)
+
+
+def _coefficient_values(factor, grids, default_domain, sample_key):
+    if default_domain:
+        return factor.evaluate()[sample_key]
+    coordinates = [grid.detach().cpu().numpy() for grid in grids]
+    evaluator = factor.evaluator._evaluator
+    if isinstance(evaluator, CustomEvaluator):
+        return evaluator.full_grid(factor, {sample_key: coordinates})[sample_key]
+    if evaluator is simple_function_evaluator:
+        trajectory = global_var.samples_manager[sample_key]
+        stored = trajectory.raw_tokens()
+        if factor.label in stored:
+            values = trajectory.values_at(stored[factor.label], coordinates)
+            return values ** factor.param('power')
+    return factor.evaluate(grids={sample_key: coordinates})[sample_key]
 
 class SystemSolverInterface(object):
     def __init__(self, system_to_adapt: SoEq, coeff_tol: float = 1.e-9, device = 'cpu'):
@@ -71,23 +87,7 @@ class SystemSolverInterface(object):
 
                 deriv_vars.append(cur_deriv_var)
             else:
-                grid_arg = None if default_domain else grids
-                # ``Factor.evaluate`` returns a PER-SAMPLE dict. On the default
-                # domain its keys are trajectory IDs, so the sample being
-                # solved has to be named; an explicitly passed grid LIST is
-                # wrapped by ``Factor.evaluate`` as ``{-1: grids}``, which is
-                # where the literal -1 came from. Using -1 for both meant every
-                # non-derivative factor -- trig, grid and custom tokens, i.e.
-                # any term the ``is_deriv`` branch above does not take -- died
-                # with ``KeyError: -1`` on the default path.
-                values = factor.evaluate(grids=grid_arg)
-                key = sample_key if default_domain else -1
-                try:
-                    value = values[key]
-                except KeyError:
-                    raise KeyError(
-                        f'No evaluated values of factor {factor.name} for '
-                        f'sample {key}; the factor carries {sorted(values)}.')
+                value = _coefficient_values(factor, grids, default_domain, sample_key)
                 # The tensor cache is numpy while everything here is torch
                 # (``coeff_tensor`` opens as ``torch.ones_like(grids[0])``),
                 # the same seam ``use_grids`` converts at for the grids.
@@ -157,9 +157,9 @@ class SystemSolverInterface(object):
 
         # free_coeff_weight = adjust_shape(free_coeff_weight, mode = mode)
         free_coeff_term = {'coeff': free_coeff_weight,
-                           'term': [None],
-                           'pow': 0,
-                           'var': [0,]}
+                           'term': [[None]],
+                           'pow': [0],
+                           'var': [0]}
         _solver_form['C'] = free_coeff_term
 
         target_weight = -1 # torch.full_like(input = grids[0], fill_value = -1.).to(self._device)
@@ -177,12 +177,12 @@ class SystemSolverInterface(object):
         return _solver_form
 
     def use_grids(self, domain_key: int = 0, grids=None): # 
-        if grids is None and self.grids is None:
+        if grids is None:
             assert domain_key is not None, 'Domain index is '
             global_var.samples_manager.require_unstrided('SystemSolverInterface.use_grids')
-            self.grids = global_var.samples_manager.grids()[domain_key] # grid_cache.get_all(mode = 'torch')
-            self.grids = [grid[global_var.samples_manager.gFunc('m')[domain_key]]
-                          for grid in self.grids]
+            trajectory = global_var.samples_manager[domain_key]
+            mask = trajectory.gFuncs('m')
+            self.grids = [grid[mask] for grid in trajectory.grids()]
             # The trajectory stores numpy grids, but every consumer downstream
             # is torch (``_term_solver_form`` opens with ``torch.ones_like``).
             # The explicit-grids branch below already converted; this one did
@@ -192,12 +192,11 @@ class SystemSolverInterface(object):
                           if not isinstance(subgrid, torch.Tensor) else subgrid
                           for subgrid in self.grids]
             
-        elif grids is not None:
+        else:
             # ``sampleIDs`` never existed on TrajectoriesManager -- the
             # property is ``trajecatoryIDs`` -- so passing explicit grids raised
             # AttributeError here instead of validating them.
-            reference = global_var.samples_manager.grids()[
-                global_var.samples_manager.trajecatoryIDs[0]]
+            reference = global_var.samples_manager[domain_key].grids()
             if len(grids) != len(reference):
                 raise ValueError(
                     'Number of passed grids does not match the problem')

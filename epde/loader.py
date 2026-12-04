@@ -29,13 +29,15 @@ from epde.cache.cache_refactored import Cache
 TYPES = {'SoEq' : SoEq, 'TFPool' : TFPool, 'cache' : Cache,
          'ParetoLevels' : ParetoLevels, 'Population' : Population}    
 
+_OLD_SYSTEM_STATE = ('moeadd_set', 'precomputed_value', '_obj_fun', 'precomputed_domain', '_domain')
+
 # In TYPESPEC_ATTRS the first element of the value tuple is list of attributes not to be pickled
 # while the second represents attributes for manual reconstruction.
 TYPESPEC_ATTRS = {'SoEq' : (['tokens_for_eq', 'tokens_supp', 'latex_form'], ['vals']), 
                   'Factor' : (['latex_form', '_ann_repr', '_latex_constructor', '_evaluator'], []), 
-                  'Equation' : (['pool', 'latex_form', '_history', '_target_term'], ['structure']), # _target_term re-linked by index, see attrs_from_dict
+                  'Equation' : (['pool', 'latex_form', '_history', '_target_term', '_eval_cache'], ['structure']),
                   'Term' : (['pool', 'latex_form'], ['structure']), 'TFPool' : ([], []), 'cache' : ([], []), 
-                  'ParetoLevels' : (['levels'], ['population']), 'Population' : ([], [])}
+                  'ParetoLevels' : (['levels', '_levels', 'sectors'], ['population']), 'Population' : ([], [])}
                   
 
 # LOADING_PRESETS = {'SoEq' : {'SoEq' : []}}
@@ -154,6 +156,11 @@ def obj_to_pickle(obj, not_to_pickle: list = [], manual_pickle: list = []):
     # pre-rename pickles (which saved the int slot) load unchanged.
     if parse_obj_type(obj) == 'Equation':
         dict_to_pickle['target_idx'] = obj.target_idx
+    if isinstance(obj, ParetoLevels) and 'sectors' in vars(obj):
+        # Population members are manually reconstructed rather than unpickled by identity.
+        dict_to_pickle['population_sectors'] = [obj.sectors.assigned(s) for s in obj.population]
+        if obj.unplaced_candidates:
+            dict_to_pickle['unplaced_sectors'] = [obj.sectors.assigned(s) for s in obj.unplaced_candidates]
 
     return dict_to_pickle
 
@@ -161,21 +168,35 @@ def attrs_from_dict(obj, attributes, except_attrs: dict = {}):
     except_dict = except_attrs[parse_obj_type(obj)]
     if 'obj_type' not in except_dict.keys():
         except_dict['obj_type'] = None
-    if isinstance(obj, Equation):
-        # Older saved equations contain the aggregate instability alone.
+    is_equation = isinstance(obj, Equation)
+    if is_equation:
+        # The original fit's generation and optimizer can be absent in older saves.
         except_dict.setdefault('_record_instability', None)
+        except_dict.setdefault('_plain_fit_generation', None)
+        except_dict.setdefault('_fit_search_identity', None)
     manual_reconstr = get_typespec_attrs(obj)[1]
     
     try:
         slots = obj.__slots__
         for slot in slots:
+            if is_equation and slot == '_eval_cache':
+                continue
             if slot not in manual_reconstr:
                 setattr(obj, slot, attributes[slot]) if slot in attributes.keys() else setattr(obj, slot, except_dict[slot])
     except AttributeError:
         slots = []
+    if is_equation:
+        # Any serialized design matrix belongs to the old training data.
+        obj.release_eval_cache()
     
+    obsolete = ()
+    if isinstance(obj, SoEq):
+        obsolete = _OLD_SYSTEM_STATE
+    elif isinstance(obj, ParetoLevels):
+        obsolete = ('population_sectors', 'unplaced_sectors', '_levels')
     obj.__dict__ = {key : item for key, item in attributes.items()
-                    if key not in except_attrs.keys() and key not in slots and key not in manual_reconstr}
+                    if key not in except_attrs and key not in slots and key not in manual_reconstr
+                    and key not in obsolete}
     for key, elem in except_attrs.items():
         if elem is not None and key not in slots and key not in manual_reconstr:
             obj.__dict__[key] = elem
@@ -185,6 +206,27 @@ def attrs_from_dict(obj, attributes, except_attrs: dict = {}):
             raise AttributeError(f'Object {man_attr} for reconstruction is missing from attributes dictionary.')
 
         obj.manual_reconst(man_attr, attributes[man_attr]['elements'], except_attrs)
+
+    if isinstance(obj, ParetoLevels) and obj.uses_sectors:
+        indices = attributes.get('population_sectors')
+        if indices is None:
+            # Older population exports stored the association on each individual.
+            indices = [s.get('_domain') if s.get('precomputed_domain') else None
+                       for s in attributes['population']['elements']]
+        pending = attributes.get('unplaced_sectors')
+        if pending is None:
+            pending = [getattr(s, '_domain', None) if getattr(s, 'precomputed_domain', False) else None
+                       for s in obj.unplaced_candidates]
+        for members, placements in ((obj.population, indices), (obj.unplaced_candidates, pending)):
+            if len(placements) != len(members):
+                raise ValueError('Saved sector count differs from the population size')
+            for member, index in zip(members, placements):
+                if index is not None:
+                    obj.sectors.member(member).set_domain(index)
+        for member in obj.unplaced_candidates:
+            if isinstance(member, SoEq):
+                for key in _OLD_SYSTEM_STATE:
+                    vars(member).pop(key, None)
 
     # Re-link the identity-tracked right-part target from the saved integer
     # position, AFTER ``structure`` was rebuilt by manual_reconst above. The

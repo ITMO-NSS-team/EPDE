@@ -12,6 +12,7 @@ import warnings
 import numpy as np
 
 import epde.globals as global_var
+from epde.optimizers.candidate_history import active_history, set_epoch
 from epde.optimizers.strategy import Strategy
 from epde.optimizers.single_criterion.ea_stop_conds import IterationLimit
 from epde.optimizers.single_criterion.supplementary import simple_sorting
@@ -51,7 +52,16 @@ class EvolutionaryStrategy(Strategy):
             self._stop_criterion.reset(**stop_criterion_params)
         population = initial_population
         observe = getattr(self._stop_criterion, 'observe', None)
+        history = active_history()
+        epoch = start_epoch
+        if history is not None and not start_epoch:
+            set_epoch(0)
         while not self._stop_criterion.check():
+            # A fresh run scores its initial pool before the first selection.
+            # The selection operator then switches the first traversal to epoch 1.
+            if history is not None and epoch:
+                set_epoch(epoch + 1)
+            epoch += 1
             self.linked_blocks.traversal(population, EA_kwargs)
             population = self.linked_blocks.output
             if observe is not None:

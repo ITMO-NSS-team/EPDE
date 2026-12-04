@@ -26,6 +26,7 @@ from epde.operators.common import plain_fit as PF
 from epde.operators.common import product_rule as PR
 from epde.optimizers.nsga import per_variable as PV
 from epde.operators.multiobjective.moeadd_specific import plane_levels
+from epde.structure.evaluation_rows import EvaluationContext
 
 
 def _load(**overrides):
@@ -335,26 +336,24 @@ class TestPerVariable:
 
 class TestVariableOrder:
 
-    @pytest.fixture(autouse=True)
-    def _own_generator(self, monkeypatch):
-        monkeypatch.setitem(PF._ORDER, 'rng', None)
-
     def test_a_seed_fixes_the_permutations(self):
-        PF.start_variable_order(7)
-        first = [PF._ORDER['rng'].permutation(4).tolist() for _ in range(5)]
-        PF.start_variable_order(7)
-        assert [PF._ORDER['rng'].permutation(4).tolist() for _ in range(5)] == first
+        context = EvaluationContext(None)
+        PF.start_variable_order(7, context=context)
+        first = [context.plain_state.order_rng.permutation(4).tolist() for _ in range(5)]
+        PF.start_variable_order(7, context=context)
+        assert [context.plain_state.order_rng.permutation(4).tolist() for _ in range(5)] == first
 
     def test_no_seed_reads_the_global_state_without_drawing(self):
+        context = EvaluationContext(None)
         np.random.seed(11)
         state = np.random.get_state()
-        PF.start_variable_order(None)
+        PF.start_variable_order(None, context=context)
         after = np.random.get_state()
         assert np.array_equal(state[1], after[1]) and state[2] == after[2]
-        a = PF._ORDER['rng'].permutation(6).tolist()
+        a = context.plain_state.order_rng.permutation(6).tolist()
         np.random.seed(11)
-        PF.start_variable_order(None)
-        assert PF._ORDER['rng'].permutation(6).tolist() == a
+        PF.start_variable_order(None, context=context)
+        assert context.plain_state.order_rng.permutation(6).tolist() == a
 
 
 # ---------------------------------------------------------------------------

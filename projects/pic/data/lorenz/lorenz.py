@@ -128,12 +128,11 @@ def lorenz_discovery(noise_level):
 
 if __name__ == "__main__":
     import torch
-    from epde.operators.utils.default_parameter_loader import EvolutionaryParams
+    from epde.interface.search_config import active_config
     print(torch.cuda.is_available())
     # Operator = fitness.SolverBasedFitness # Replace by the developed PIC-based operator.
     # Operator = fitness.PIC
-    params = EvolutionaryParams()
-    operator_params = params.get_default_params_for_operator('SolverFreeFitness') #{"penalty_coeff": 0.2, "pinn_loss_mult": 1e4}
+    operator_params = active_config().evolution.operators['SolverFreeFitness'].copy() #{"penalty_coeff": 0.2, "pinn_loss_mult": 1e4}
     print('operator_params ', operator_params)
     # L2LRFitness became a SolverFreeFitness host plus pluggable objective
     # fillers; its WAPE core is the Discrepancy filler's default option.

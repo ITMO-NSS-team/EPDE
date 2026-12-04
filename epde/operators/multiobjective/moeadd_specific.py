@@ -15,6 +15,8 @@ from typing import Union, Tuple
 from functools import reduce, partial
 
 from epde.optimizers.moeadd.moeadd import ParetoLevels, ObjFunNormalizer
+from epde.optimizers.moeadd.solution_template import get_domain_idx
+from epde.optimizers import candidate_history
 from epde.operators.utils.template import CompoundOperator, add_base_param_to_operator
 import epde.globals as global_var
 from epde.operators.multiobjective.mutations import get_basic_mutation
@@ -58,18 +60,18 @@ def penalty_based_intersection(sol_obj, weight, ideal_obj,
     return d_1 + penalty_factor * d_2
 
 
-def population_to_sectors(population, weights, obj_normalizer=None):
-    '''
-    The distribution of the solutions into the domains, defined by weights vectors.
-
-    ``obj_normalizer`` reaches MOEA/DD Eq. (6) through
-    ``MOEADDSolution.get_domain``, so a solution's subregion is decided on the
-    same scale ``penalty_based_intersection`` and ``marriageSolutionAssignment``
-    use. It only affects solutions whose association has not been derived yet.
-    '''
-    solution_selection = lambda weight_idx: [solution for solution in population
-                                             if solution.get_domain(weights, obj_normalizer) == weight_idx]
-    return list(map(solution_selection, np.arange(len(weights))))
+def population_to_sectors(population, weights, obj_normalizer=None, assignments=None):
+    """Group members in population order. A new association uses the supplied objective scale."""
+    groups = [[] for _ in weights]
+    for solution in population:
+        if assignments is not None:
+            sector = assignments.get_domain(solution, weights, obj_normalizer)
+        elif hasattr(solution, 'get_domain'):
+            sector = solution.get_domain(weights, obj_normalizer)
+        else:
+            sector = get_domain_idx(solution, weights, obj_normalizer)
+        groups[sector].append(solution)
+    return groups
 
 
 def _most_crowded_domain(domain_solutions: list, weights: np.ndarray, best_obj: np.ndarray,
@@ -141,7 +143,7 @@ def locate_pareto_worst(levels, weights: np.ndarray, best_obj: np.ndarray, penal
     '''
     Function dedicated to the selection of the worst solution on the Pareto levels.
     '''
-    domain_solutions = (population_to_sectors(levels.population, weights, levels.normalizer)
+    domain_solutions = (population_to_sectors(levels.population, weights, levels.normalizer, levels.sectors)
                         if sectors is None else sectors)
     most_crowded_domain = _most_crowded_domain(domain_solutions, weights, best_obj,
                                                penalty_factor, levels.normalizer)
@@ -316,6 +318,14 @@ def per_equation_worst(levels_obj):
 class PopulationUpdater(CompoundOperator):
     key = 'PopulationUpdater'
 
+    @staticmethod
+    def _record_replacement(offspring, discarded, source):
+        if offspring is discarded:
+            candidate_history.outcome(offspring, 'rejected', source)
+        else:
+            candidate_history.outcome(discarded, 'removed', source)
+            candidate_history.outcome(offspring, 'admitted', source)
+
     def apply(self, objective: Tuple, arguments: dict):
         '''
         Update population to get the pareto-nondominated levels with the worst element removed.
@@ -329,9 +339,12 @@ class PopulationUpdater(CompoundOperator):
 
         # Add offspring to population and update non-dominated levels
         levels_obj.update(objective[0])
+        candidate_history.outcome(objective[0], 'handover', 'moeadd_insertion')
 
         if niching_per_equation(levels_obj.population):
-            levels_obj.delete_point(per_equation_worst(levels_obj))
+            worst_solution = per_equation_worst(levels_obj)
+            levels_obj.delete_point(worst_solution)
+            self._record_replacement(objective[0], worst_solution, 'moeadd_equation_niching')
             return
 
         # Sector association is computed once per update and passed into
@@ -339,7 +352,7 @@ class PopulationUpdater(CompoundOperator):
         # The normalizer goes with it so Eq. (6) is evaluated on the scale PBI
         # selects on -- the same scale the initial marriage assignment used.
         population_sectors = population_to_sectors(levels_obj.population, weights,
-                                                   levels_obj.normalizer)
+                                                   levels_obj.normalizer, levels_obj.sectors)
 
         if len(levels_obj.levels) == 1:
             # Algorithm 4, Case 1: single front — decomposition on entire population
@@ -392,6 +405,7 @@ class PopulationUpdater(CompoundOperator):
                                                          sectors=population_sectors)
 
         levels_obj.delete_point(worst_solution)
+        self._record_replacement(objective[0], worst_solution, 'moeadd_decomposition')
         
     @property
     def arguments(self):
@@ -431,7 +445,8 @@ class PopulationUpdaterConstrained(object):
                                                      self.params['PBI_penalty'])
             else:
                 if objective[1].levels[len(objective[1].levels) - 1] == 1:
-                    domain_solutions = population_to_sectors(objective[1].population, self_args['weights'])
+                    domain_solutions = population_to_sectors(objective[1].population, self_args['weights'],
+                                                             assignments=objective[1].sectors)
                     reference_solution = objective[1].levels[len(objective[1].levels) - 1][0]
                     reference_solution_domain = [idx for idx in np.arange(domain_solutions) if reference_solution in domain_solutions[idx]]
                     if len(domain_solutions[reference_solution_domain] == 1):
@@ -440,8 +455,8 @@ class PopulationUpdaterConstrained(object):
                     else:
                         worst_solution = reference_solution
                 else:
-                    last_level_by_domains = population_to_sectors(objective[1].levels[len(objective[1].levels)-1], 
-                                                                  self_args['weights'])
+                    last_level_by_domains = population_to_sectors(objective[1].levels[len(objective[1].levels)-1],
+                                                                  self_args['weights'], assignments=objective[1].sectors)
                     most_crowded_count = np.max([len(domain) for domain in last_level_by_domains]); 
                     crowded_domains = [domain_idx for domain_idx in np.arange(len(self_args['weights'])) 
                                        if len(last_level_by_domains[domain_idx]) == most_crowded_count]
@@ -470,7 +485,8 @@ class PopulationUpdaterConstrained(object):
             infeasible.reverse()
             infeasible = infeasible[:np.nonzero(cv_values)[0].size]
             deleted = False
-            domain_solutions = population_to_sectors(objective[1].population, self_args['weights'])
+            domain_solutions = population_to_sectors(objective[1].population, self_args['weights'],
+                                                     assignments=objective[1].sectors)
             
             for infeasable_element in infeasible:
                 domain_idx = [domain_idx for domain_idx, domain in enumerate(domain_solutions) if infeasable_element in domain][0]
@@ -497,8 +513,9 @@ def use_item_if_no_default(key, arg : dict, replacement_arg : dict):
     return arg
 
 
-def get_basic_populator_updater(params : dict = {}):
-    add_kwarg_to_operator = partial(add_base_param_to_operator, target_dict = params)    
+def get_basic_populator_updater(params : dict = {}, *, operator_defaults=None):
+    add_kwarg_to_operator = partial(
+        add_base_param_to_operator, target_dict=params, operator_defaults=operator_defaults)
     
     pop_updater = PopulationUpdater()
     add_kwarg_to_operator(operator = pop_updater)    
@@ -506,8 +523,9 @@ def get_basic_populator_updater(params : dict = {}):
     return pop_updater
 
 
-def get_constrained_populator_updater(params : dict = {}, constraints : list = []):
-    add_kwarg_to_operator = partial(add_base_param_to_operator, target_dict = params)
+def get_constrained_populator_updater(params : dict = {}, constraints : list = [], *, operator_defaults=None):
+    add_kwarg_to_operator = partial(
+        add_base_param_to_operator, target_dict=params, operator_defaults=operator_defaults)
     
     pop_updater = PopulationUpdaterConstrained(constraints = constraints)
     add_kwarg_to_operator(operator = pop_updater)        
@@ -620,7 +638,7 @@ def _declined_by_selection(eq) -> bool:
     """A fit-degenerate equation that right-part selection DECLINED, as opposed
     to a fitted one the fitness host stamped (a discrepancy over the
     degeneracy threshold, an amplified fit, a failed solve). The decline
-    zeroes every weight (``right_part_selection._mark_unassignable``); a fit
+    zeroes every weight (``fit_rules._mark_unassignable``); a fit
     the sweep accepted keeps a non-zero term weight, since the sweep declines
     an all-zero support."""
     weights = getattr(eq, 'weights_internal', None)
@@ -652,7 +670,7 @@ def regenerate_degenerate_equations(offspring, right_part_selector, chromosome_f
     before any redraw, a declined equation beside it included: the fit is
     kept, so its stamp stands whatever the redraws give.
 
-    The redraw is selected inside ``resample_scope``: the equations still
+    The redraw passes ``resample=True`` to the selector: the equations still
     fitted keep their fits, so a pass fits only the redrawn equations. The
     chromosome fitness then scores the system as it always does. With every
     other equation scored, a redraw declined again is not scored at all. A
@@ -671,7 +689,6 @@ def regenerate_degenerate_equations(offspring, right_part_selector, chromosome_f
     (``so_specific.ResamplingRightPartSelector``).
     """
     from epde.interface.search_config import active_config
-    from epde.operators.common.right_part_selection import resample_scope
     if budget is None:
         budget = RESAMPLE_BUDGET
     repair = active_config().search_space.system_rps_mode == 'repair'
@@ -690,15 +707,16 @@ def regenerate_degenerate_equations(offspring, right_part_selector, chromosome_f
             if passes >= max_passes:
                 break
             passes += 1
+        candidate_history.outcome(offspring, 'rejected', 'regenerate_degenerate_equations')
         for i in degenerate:
             # ``randomize`` rebuilds through ``__init__``, which resets.
             equations[i].randomize()
             if i in declined:
                 redraws[i] = redraws.get(i, 0) + 1
-        offspring.reset_moeadd_state()
-        with resample_scope():
-            right_part_selector.apply(objective=offspring, arguments=rps_args)
+        candidate_history.offer(offspring, 'degenerate_equation_redraw')
+        right_part_selector.apply(objective=offspring, arguments={**rps_args, 'resample': True})
         chromosome_fitness.apply(objective=offspring, arguments=fitness_args)
+        candidate_history.fitted(offspring, 'degenerate_equation_redraw')
 
     left = {i for i, eq in enumerate(offspring.vals) if _equation_is_degenerate(eq)}
     for i, used in redraws.items():
@@ -734,9 +752,11 @@ def _rps_fitness_regenerate(candidate, right_part_selector, chromosome_fitness,
     duplicate verdict read here cannot be overturned by the fit.
     """
     right_part_selector.apply(objective=candidate, arguments=rps_args)
+    candidate_history.fitted(candidate, 'initial_right_part_selection')
     if skip_fitness_if is not None and skip_fitness_if(candidate):
         return False
     chromosome_fitness.apply(objective=candidate, arguments=fitness_args)
+    candidate_history.fitted(candidate, 'initial_chromosome_fitness')
     regenerate_degenerate_equations(candidate, right_part_selector,
                                     chromosome_fitness, rps_args, fitness_args)
     return True
@@ -745,18 +765,26 @@ def _rps_fitness_regenerate(candidate, right_part_selector, chromosome_fitness,
 class OffspringUpdater(CompoundOperator):
     key = 'ParetoLevelUpdater'
 
+    def __init__(self, param_keys=(), *, sector_mating=False):
+        super().__init__(param_keys)
+        self._sector_mating = sector_mating
+
+    @property
+    def arguments(self):
+        return {'weight_idx', 'weights'} if self._sector_mating else set()
+
     def apply(self, objective: ParetoLevels, arguments: dict):
-        # The system right-part selector in ``system_rps_mode='assignment'``
-        # skips the variants this population has already seen; 'repair' mode
-        # does not read the history.
-        from epde.operators.common.right_part_selection import system_history
-        with system_history(objective.history):
-            return self._update(objective, arguments)
+        return self._update(objective, arguments)
 
     def _update(self, objective: ParetoLevels, arguments: dict):
         from epde.optimizers.nsga.per_variable import reorientation_origin, take_plan_status
         self_args, subop_args = self.parse_suboperator_args(arguments=arguments)
 
+        rps_args = {**subop_args['right_part_selector'], 'system_history': objective.history}
+        if self._sector_mating:
+            index = self_args['weight_idx']
+            focus = index % len(objective.population[0].vals) if niching_per_equation(objective.population) else None
+            rps_args['mating_sector'] = (self_args['weights'][index], objective.normalizer, focus)
         while objective.unplaced_candidates:
             offspring = objective.unplaced_candidates.pop()
             # An assembled child (evolution.niching='per_variable') carries its plan status;
@@ -771,13 +799,6 @@ class OffspringUpdater(CompoundOperator):
             # RPS-state reset is no longer done here in bulk; it is coupled to
             # the structure-changing operators (EquationCrossover / Equation
             # Mutation), so only changed equations are re-selected.
-            # Crossover offspring are deepcopies of their parents and so
-            # inherit the parent's cached sector domain / objective vector
-            # (precomputed_domain / precomputed_value). Reset, so niching
-            # operates on the offspring's OWN objective-space position --
-            # consistent with create()-rebuilt solutions, whose caches are
-            # reset by MOEADDSolution.__init__.
-            offspring.reset_moeadd_state()
             # ``chromosome_mutation`` (SystemMutation) mutates its input
             # IN PLACE and returns the same object -- the pop() above is
             # the only live reference, so no defensive deepcopy is needed.
@@ -787,14 +808,12 @@ class OffspringUpdater(CompoundOperator):
             temp_offspring = offspring
             total_attempts = 0
             hit_offspring_cap = False
+            source = 'assembled_offspring' if plan_status is not None else 'mutated_offspring'
             while True:
                 total_attempts += 1
                 temp_offspring = self.suboperators['chromosome_mutation'].apply(objective=temp_offspring,
                                                                                 arguments=subop_args['chromosome_mutation'])
-                # EquationMutation already reset the RPS state of the changed
-                # equations; only the moeadd niching cache must be re-derived
-                # from the post-mutation objectives.
-                temp_offspring.reset_moeadd_state()
+                candidate_history.offer(temp_offspring, source)
                 # SoEqRightPartSelector resolves system degeneracy inline
                 # (no equation carries another's target as a standalone term,
                 # and no two equations share an identical active structure),
@@ -804,10 +823,11 @@ class OffspringUpdater(CompoundOperator):
                 token = reorientation_origin.set(origin) if origin is not None else None
                 try:
                     self.suboperators['right_part_selector'].apply(objective=temp_offspring,
-                                                                   arguments=subop_args['right_part_selector'])
+                                                                   arguments=rps_args)
                 finally:
                     if token is not None:
                         reorientation_origin.reset(token)
+                candidate_history.fitted(temp_offspring, 'offspring_right_part_selection')
 
                 system = temp_offspring.equations_labels
                 if system in objective.history and self._swap_arrangement(temp_offspring, objective,
@@ -818,6 +838,7 @@ class OffspringUpdater(CompoundOperator):
                 if system not in objective.history:
                     self.suboperators['chromosome_fitness'].apply(objective=temp_offspring,
                                                                   arguments=subop_args['chromosome_fitness'])
+                    candidate_history.fitted(temp_offspring, 'offspring_chromosome_fitness')
                     # Redraw ONLY the fit-degenerate equations (declined by
                     # right-part selection or stamped by the fitness host),
                     # each within its budget, leaving the system's good
@@ -827,7 +848,7 @@ class OffspringUpdater(CompoundOperator):
                         temp_offspring,
                         self.suboperators['right_part_selector'],
                         self.suboperators['chromosome_fitness'],
-                        subop_args['right_part_selector'],
+                        rps_args,
                         subop_args['chromosome_fitness'])
                     # The pre-fit check above already keyed the PRUNED active
                     # structure -- ``right_part_selector`` fits and prunes, and
@@ -854,6 +875,11 @@ class OffspringUpdater(CompoundOperator):
                     # the active label so an identical pruned candidate
                     # short-circuits, then keep searching for a novel one.
                     objective.history.add(final_label)
+                if candidate_history.active_history() is not None:
+                    candidate_history.outcome(
+                        temp_offspring, 'rejected',
+                        'offspring_degenerate' if has_degenerate_equation(temp_offspring)
+                        else 'offspring_duplicate')
                 siblings_placed = self._place_siblings(temp_offspring, objective, subop_args)
                 if plan_status is not None and total_attempts == 1:
                     _loop_stats.record('PerVariable.first_fit.' + plan_status
@@ -863,8 +889,10 @@ class OffspringUpdater(CompoundOperator):
                     if global_var.verbose.candidate_objectives:
                         print("Could not generate unique offspring")
                     break
+                source = 'offspring_mutation_retry'
                 if attempt == mutation_attempt_limit:
                     temp_offspring.create()
+                    source = 'offspring_system_redraw'
                     replaced += 1
                     attempt = 0
                     # print("Could not generate unique offspring")
@@ -888,8 +916,8 @@ class OffspringUpdater(CompoundOperator):
         for sibling in take_siblings(offspring):
             label = sibling.equations_labels
             if label in objective.history or has_degenerate_equation(sibling):
+                candidate_history.outcome(sibling, 'rejected', 'offspring_sibling_gate')
                 continue
-            sibling.reset_moeadd_state()
             self.suboperators['pareto_level_updater'].apply(objective=(sibling, objective),
                                                             arguments=subop_args['pareto_level_updater'])
             objective.history.add(label)
@@ -917,6 +945,7 @@ class OffspringUpdater(CompoundOperator):
             return False
         self.suboperators['chromosome_fitness'].apply(objective=offspring,
                                                       arguments=subop_args['chromosome_fitness'])
+        candidate_history.fitted(offspring, 'offspring_arrangement_fitness')
         if has_degenerate_equation(offspring) or offspring.equations_labels != label:
             return False
         new, old = np.asarray(offspring.obj_fun, dtype=float), np.asarray(incumbent.obj_fun, dtype=float)
@@ -924,8 +953,15 @@ class OffspringUpdater(CompoundOperator):
             _loop_stats.record('OffspringUpdater.arrangement_kept', 1, 1)
             return False
         _loop_stats.record('OffspringUpdater.arrangement_swapped', 1, 1)
-        offspring.reset_moeadd_state()
         if config.evolution.engine == 'nsga2':
+            if candidate_history.active_history() is not None:
+                # Appended children have not been ranked yet. They can be
+                # replaced here before reaching the generation's truncation.
+                incumbent_ranked = any(member is incumbent for level in objective.levels
+                                       for member in level)
+                candidate_history.outcome(incumbent, 'removed' if incumbent_ranked else 'rejected',
+                                          'nsga_arrangement_swap')
+                candidate_history.outcome(offspring, 'handover', 'nsga_arrangement_swap')
             objective.population = [offspring if member is incumbent else member
                                     for member in objective.population]
             objective.levels = [[offspring if member is incumbent else member for member in level]
@@ -933,24 +969,28 @@ class OffspringUpdater(CompoundOperator):
         else:
             objective.delete_point(incumbent)
             objective.update(offspring)
+            candidate_history.outcome(incumbent, 'removed', 'moeadd_arrangement_swap')
+            candidate_history.outcome(offspring, 'admitted', 'moeadd_arrangement_swap')
         return True
 
 def get_pareto_levels_updater(right_part_selector : CompoundOperator, chromosome_fitness : CompoundOperator,
                               sparsity : CompoundOperator,
                               mutation : CompoundOperator = None, constrained : bool = False,
                               mutation_params : dict = {}, pl_updater_params : dict = {},
-                              combiner_params : dict = {}, pl_updater : CompoundOperator = None):
+                              combiner_params : dict = {}, pl_updater : CompoundOperator = None,
+                              *, sector_mating: bool = False, operator_defaults=None):
     """``pl_updater`` replaces the level updater MOEA/DD's survival uses
     (``PopulationUpdater``), e.g. with ``evolution.engine='nsga2'``'s
     ``AppendUpdater``; None builds the default."""
-    add_kwarg_to_updater = partial(add_base_param_to_operator, target_dict = combiner_params)
-    updater = OffspringUpdater()
+    add_kwarg_to_updater = partial(
+        add_base_param_to_operator, target_dict=combiner_params, operator_defaults=operator_defaults)
+    updater = OffspringUpdater(sector_mating=sector_mating)
     add_kwarg_to_updater(operator = updater)
 
     if mutation is None:
-        mutation = get_basic_mutation(mutation_params)
+        mutation = get_basic_mutation(mutation_params, operator_defaults=operator_defaults)
     if pl_updater is None:
-        pl_updater = get_basic_populator_updater(pl_updater_params)
+        pl_updater = get_basic_populator_updater(pl_updater_params, operator_defaults=operator_defaults)
     updater.set_suboperators(operators = {'chromosome_mutation' : mutation,
                                           'pareto_level_updater' : pl_updater,
                                           # Dormant hook retained for the legacy
@@ -966,14 +1006,7 @@ class InitialParetoLevelSorting(CompoundOperator):
     key = 'InitialParetoLevelSorting'
 
     def apply(self, objective : ParetoLevels, arguments : dict):
-        # See OffspringUpdater.apply: the history is read only by the
-        # 'assignment' system right-part selector. A new initial population
-        # never inherits the previous fit's mating sector (variant_pick='sector').
-        from epde.operators.common.right_part_selection import system_history, set_mating_sector
-        if len(objective.population) == 0:
-            set_mating_sector(None)
-        with system_history(objective.history):
-            return self._sort(objective, arguments)
+        return self._sort(objective, arguments)
 
     @staticmethod
     def _grow_if_crowded(objective, idx, candidate, first_level, extension, pool_exhausted) -> None:
@@ -1034,7 +1067,7 @@ class InitialParetoLevelSorting(CompoundOperator):
             cut_at = None
             rps_op = self.suboperators['right_part_selector']
             fitness_op = self.suboperators['chromosome_fitness']
-            rps_args = subop_args['right_part_selector']
+            rps_args = {**subop_args['right_part_selector'], 'system_history': objective.history}
             fitness_args = subop_args['chromosome_fitness']
             # At most half the initial population on the first Pareto level,
             # whatever the size asked for: past the last slot, fresh systems are
@@ -1050,7 +1083,7 @@ class InitialParetoLevelSorting(CompoundOperator):
             # system_rps_mode='plain': a placed system's S+{1} versions that its
             # fit could not rank against S (``plain_fit.take_siblings``) take the
             # next slots, already fitted.
-            from epde.operators.common.plain_fit import take_siblings
+            from epde.operators.common.plain_fit import reject_pending_siblings, take_siblings
             fitted_siblings = set()
 
             for idx, candidate in enumerate(objective.unplaced_candidates):
@@ -1062,6 +1095,7 @@ class InitialParetoLevelSorting(CompoundOperator):
                 if id(candidate) in fitted_siblings:
                     objective.history.add(candidate.equations_labels)
                     first_level.place(candidate)
+                    candidate_history.outcome(candidate, 'admitted', 'initial_sibling')
                     self._grow_if_crowded(objective, idx, candidate, first_level, extension,
                                           pool_exhausted)
                     continue
@@ -1069,6 +1103,10 @@ class InitialParetoLevelSorting(CompoundOperator):
                 hit_cap = False
                 while True:
                     candidate.reset_state(True)
+                    source = ('initial_retry' if attempts else
+                              'initial_extension' if id(candidate) in extension else
+                              'initial_pool')
+                    candidate_history.offer(candidate, source)
                     # SoEqRightPartSelector resolves system degeneracy inline
                     # and leaves the pruned ACTIVE structure behind; the retry
                     # below additionally rejects fit-degenerate candidates and
@@ -1096,6 +1134,9 @@ class InitialParetoLevelSorting(CompoundOperator):
                         break
                     if attempts >= uniqueness_attempt_limit and (
                             id(candidate) in extension or (floor is not None and idx >= floor)):
+                        candidate_history.outcome(candidate, 'rejected', 'initial_population_cut')
+                        if candidate_history.active_history() is not None:
+                            reject_pending_siblings(candidate, 'initial_population_cut')
                         cut_at = idx
                         break
                     if attempts >= uniqueness_attempt_limit:
@@ -1111,12 +1152,17 @@ class InitialParetoLevelSorting(CompoundOperator):
                             # No non-degenerate form found for this slot at all
                             # -> genuine search-space collapse.
                             hit_cap = True
+                            candidate_history.outcome(candidate, 'rejected', 'initial_search_space_collapse')
+                            if candidate_history.active_history() is not None:
+                                reject_pending_siblings(candidate, 'initial_search_space_collapse')
                         else:
                             # Non-degenerate but only duplicates remain: the
                             # unique pool is exhausted. Accept this duplicate as
                             # a fill, and stop retrying uniqueness on later slots.
                             pool_exhausted = True
                         break
+                    candidate_history.outcome(candidate, 'rejected',
+                                              'initial_degenerate' if degenerate else 'initial_duplicate')
                     attempts += 1
                     candidate.create()
                 if cut_at is not None:
@@ -1166,12 +1212,14 @@ class InitialParetoLevelSorting(CompoundOperator):
                 # ``system`` is the placed candidate's active structure.
                 objective.history.add(system)
                 first_level.place(candidate)
+                candidate_history.outcome(candidate, 'admitted', 'initial_population')
                 if global_var.verbose.candidate_objectives:
                     print(candidate.obj_fun)
                 inserted = 0
                 for sibling in take_siblings(candidate):
                     if (sibling.equations_labels in objective.history
                             or has_degenerate_equation(sibling)):
+                        candidate_history.outcome(sibling, 'rejected', 'initial_sibling_gate')
                         continue
                     inserted += 1
                     objective.unplaced_candidates.insert(idx + inserted, sibling)
@@ -1191,6 +1239,10 @@ class InitialParetoLevelSorting(CompoundOperator):
                 return
             if cut_at is not None:
                 allowed = len(objective.unplaced_candidates)
+                if candidate_history.active_history() is not None:
+                    for discarded in objective.unplaced_candidates[cut_at:]:
+                        if id(discarded) in fitted_siblings:
+                            candidate_history.outcome(discarded, 'rejected', 'initial_population_cut')
                 objective.unplaced_candidates = list(objective.unplaced_candidates[:cut_at])
                 # Below the floor a dry pool fills slots with duplicates, so the
                 # slots are not all distinct systems: say how many are.
@@ -1238,8 +1290,9 @@ class InitialParetoLevelSorting(CompoundOperator):
     
 def get_initial_sorter(right_part_selector : CompoundOperator, 
                        chromosome_fitness : CompoundOperator, 
-                       sorter_params : dict = {}):
-    add_kwarg_to_updater = partial(add_base_param_to_operator, target_dict = sorter_params)
+                       sorter_params : dict = {}, *, operator_defaults=None):
+    add_kwarg_to_updater = partial(
+        add_base_param_to_operator, target_dict=sorter_params, operator_defaults=operator_defaults)
     sorter = InitialParetoLevelSorting()
     add_kwarg_to_updater(operator = sorter)
     sorter.set_suboperators(operators = {'right_part_selector' : right_part_selector,
@@ -1276,8 +1329,8 @@ def _debug_assert_rps_unique(objective) -> list:
     an all-False result here. Use this in tests or temporary asserts to catch
     regressions; do NOT wire it back into the operator graph as a repair step.
     """
-    # Local import: right_part_selection sits above this module's imports.
-    from epde.operators.common.right_part_selection import _carries_target_of
+    # Local import: system_target_selection sits above this module's imports.
+    from epde.operators.common.system_target_selection import _carries_target_of
     equations = list(objective.vals)
     sigs = [eq.active_terms_labels for eq in equations]
     flagged = [any(_carries_target_of(owner, carrier)

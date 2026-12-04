@@ -6,6 +6,16 @@ coefficients fitted separately. Each record has its own grid for preprocessing
 and instability scoring. Use the same variables in the same order in every
 record.
 
+For `plain` and `assignment`, `'mean'` requires each contributing record to
+distinguish the selected terms, including the intercept when fitted. In
+`'joint'` mode the combined records must distinguish those terms. For example,
+if two fields are proportional within each record but their ratio changes
+between records, the joint fit can identify both coefficients.
+
+With multiple recordings and `'mean'` fitting, assignment compares candidate
+equations using the fitness of their averaged coefficients. With per-record
+WAPE, each recording contributes both its error and its instability to the comparison.
+
 Pass a list of `Trajectory` objects to `EpdeSearch.fit(data=...)`. Create
 each trajectory with `createDomain` and `createTrajectory`. `EpdeMultisample`
 also accepts `(grids, fields)` pairs with a dictionary of named arrays or a
@@ -24,10 +34,18 @@ require rescaling the data.
 ## Comparing complete systems across recordings
 
 Use `multisample_discrepancy='per_record'` with solver-free multiobjective
-NSGA-II, WAPE and instability to expose every recording's error to the
+NSGA-II, WAPE and instability to expose both scores from every recording to the
 optimizer. Pair it with `multisample_mode='joint'` to fit one coefficient
 vector per equation. With R recordings and E equations, each system has
-R × E WAPE values ordered by trajectory ID and then equation, followed by E instabilities.
+2 × R × E objectives. For each trajectory ID in sorted order, EPDE emits
+the WAPE of each equation in chromosome order, then the instability of each
+equation in the same order. For a scalar equation on two recordings this is
+`(WAPE₁, instability₁, WAPE₂, instability₂)`. Assignment compares supports
+and complete systems on these coordinates. Each instability uses that
+recording's evaluation grid.
+If a window-based estimator supplies no estimate on a recording, that
+instability coordinate receives the largest finite float. A capped
+instability can still trade off against the scores on another recording.
 The default discrepancy setting, `'mean'`, averages each equation's WAPE
 over its recordings.
 

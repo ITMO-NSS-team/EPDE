@@ -1,4 +1,5 @@
 from typing import Union, List, Dict
+from collections.abc import Mapping
 from types import FunctionType
 from functools import singledispatch
 
@@ -221,64 +222,51 @@ class PregenBOperator(object):
             required_bc_ord = self.max_deriv_orders
         assert set(self.variables) == set(required_bc_ord.keys()), 'Some conditions miss required orders.'
 
+        trajectory = global_var.samples_manager[domain_key]
+        solver_grid = grids is None
         if vals is None:
-            # The cached rows are read back as a whole-grid field below.
             global_var.samples_manager.require_unstrided('PregenBOperator.generate_default_bc')
-            val_keys = {key: (key, (1.0,)) for key in self.variables}
-
-        if grids is None:
-            grids = global_var.samples_manager.grids(mode='solver')[domain_key]
+        if solver_grid:
+            grids = trajectory.grids(mode='solver')
         # The trajectory's grids come back as numpy; everything below indexes
         # them and calls ``.detach()``. Same normalisation
         # ``SystemSolverInterface.use_grids`` performs.
         grids = [grid if isinstance(grid, torch.Tensor)
                  else torch.from_numpy(np.asarray(grid)) for grid in grids]
 
-        # ``device`` was hardcoded to 'cpu' here (with the standing
-        # "TODO: set devices for all torch objs" below), so every boundary
-        # coordinate and value was built on the CPU while the solver put its
-        # net wherever ``solver.device`` said -- the vendored solver then hit
-        # a device mismatch inside its own Neumann BC evaluation.
-        device_on_cpu = (device == 'cpu')
         relative_bc_location = {0: (), 1: (0,), 2: (0, 1),
                                 3: (0., 0.5, 1.), 4: (0., 1/3., 2/3., 1.)}
 
         bconds = []
         tensor_shape = grids[0].shape
 
-        def get_boundary_ind(tensor_shape, axis, rel_loc):
-            return tuple(np.meshgrid(*[np.arange(shape) if dim_idx != axis else min(int(rel_loc * shape), shape-1)
-                                       for dim_idx, shape in enumerate(tensor_shape)], indexing='ij'))
-
         for var_idx, variable in enumerate(self.variables):
+            if not any(required_bc_ord[variable]):
+                continue
+            if vals is None:
+                # Solver fitness uses the preprocessed interior. Public prediction
+                # on explicit coordinates uses the original observations.
+                field = trajectory.box_field(variable) if solver_grid else trajectory.raw_field(variable)
+            else:
+                field = vals[variable] if isinstance(vals, Mapping) else vals
+                if tuple(np.shape(field)) == (*tensor_shape, 1):
+                    field = field[..., 0]
+                if tuple(np.shape(field)) != tuple(tensor_shape):
+                    raise ValueError(f'Boundary data for {variable!r} must match grid shape {tuple(tensor_shape)}.')
             for ax_idx, ax_ord in enumerate(required_bc_ord[variable]):
                 for loc in relative_bc_location[ax_ord]:
-                    indexes = get_boundary_ind(tensor_shape, ax_idx, rel_loc=loc)
-
-                    if device_on_cpu:
-                        coords = np.array([grids[idx][indexes].detach().numpy() for idx in np.arange(len(tensor_shape))]).T
+                    n = tensor_shape[ax_idx]
+                    face = (slice(None),) * ax_idx + (min(int(loc * n), n - 1),)
+                    points = [grid[face].reshape(-1) for grid in grids]
+                    coords = torch.stack(points, dim=1).to(device=device, dtype=torch.float32)
+                    if vals is None and not solver_grid:
+                        bc_values = trajectory.values_at(field, [p.detach().cpu().numpy() for p in points])
                     else:
-                        coords = np.array([grids[idx][indexes].detach().cpu().numpy()
-                                           for idx in np.arange(len(tensor_shape))]).T
-                    if coords.ndim > 2:
-                        coords = coords.squeeze()
-
-                    if vals is None:
-                        # ``getSingleSample`` never existed; the trajectory
-                        # accessor is ``getSingleTrajectory(label, traj_key)``.
-                        bc_values = global_var.samples_manager.getSingleTrajectory(
-                            val_keys[variable], domain_key).reshape(tensor_shape)[indexes]
-                    else:
-                        bc_values = vals[indexes]
-
-                    bc_values = np.expand_dims(bc_values, axis=0).T
-                    coords = torch.from_numpy(coords).to(device).float()
-
-                    bc_values = torch.from_numpy(bc_values).to(device).float() # TODO: set devices for all torch objs
+                        bc_values = field[face]
                     operator = BOPElement(axis=ax_idx, key=variable, coeff=1, term=[None],
                                           power=1, var=var_idx, rel_location=loc, device=device)
                     operator.set_grid(grid=coords)
-                    operator.values = bc_values
+                    operator.values = torch.as_tensor(bc_values, dtype=torch.float32, device=device).reshape(-1, 1)
                     bconds.append(operator)
         # print('Types of conds:', [type(cond) for cond in bconds])
         self.conditions = bconds

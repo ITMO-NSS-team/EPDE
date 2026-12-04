@@ -50,6 +50,8 @@ import numpy as np
 import pytest
 
 import epde.operators.common.right_part_selection as rps
+from epde.operators.common import equation_target_selection
+from epde.structure.evaluation_rows import term_value_key
 from conftest import using_config
 from test_lin_dep_scrub_multisample import FakeTerm, N0, N1, _cols, _independent_pair, _run
 from test_rps_single_equation_paths import (  # noqa: F401
@@ -343,7 +345,7 @@ class TestTheOutputIsBuiltFromTheInput:
         runs = []
         for read_entry in (True, False):
             if not read_entry:
-                monkeypatch.setattr(rps, '_structure_snapshot', lambda equation: None)
+                monkeypatch.setattr(equation_target_selection, '_structure_snapshot', lambda equation: None)
             eq = _probe_equation(second_order_probe_pool, text)
             selector = _real_selector()
             np.random.seed(0)
@@ -730,13 +732,15 @@ class TestTheResample:
             fitness.apply(system, {})
 
     @staticmethod
-    def _regenerate(system, sys_selector, fitness, **kwargs):
+    def _regenerate(system, sys_selector, fitness, *, rps_args=None, **kwargs):
         from epde.operators.multiobjective.moeadd_specific import (
             regenerate_degenerate_equations)
+        if rps_args is None:
+            rps_args = {}
         with warnings.catch_warnings():
             warnings.simplefilter('ignore')
             return regenerate_degenerate_equations(system, sys_selector, fitness,
-                                                   {}, {}, **kwargs)
+                                                   rps_args, {}, **kwargs)
 
     def test_redraws_that_all_decline_spend_exactly_the_budget(self, uv_pool, monkeypatch):
         """Every redraw is declined again: the u-equation is redrawn exactly
@@ -902,17 +906,18 @@ class TestTheResample:
 
         redraws = self._script_redraws(monkeypatch, uv_pool, [FITTING_U])
         fits = self._spy_fits(monkeypatch)
-        assert self._regenerate(system, sys_selector, fitness) is True
+        rps_args = {'resample': False}
+        assert self._regenerate(system, sys_selector, fitness, rps_args=rps_args) is True
 
         assert redraws == [eq_u]
         assert fits and set(fits) == {'u'}
         assert _fitted_state(eq_v) == v_fit
+        assert rps_args == {'resample': False}
 
     def test_outside_a_resample_every_equation_is_selected_again(self, uv_pool,
                                                                  monkeypatch):
-        """The scope changes the resample only: the ordinary system selection
-        (a mutated offspring, a new candidate) still selects every equation of
-        the system, fitted or not."""
+        """An ordinary selection selects every equation of the system, while
+        a resample preserves the equations that are still fitted."""
         selector, sys_selector, fitness = self._wiring()
         system = TestADeclinedCandidate._system(uv_pool)
         self._script_redraws(monkeypatch, uv_pool, [FITTING_U])
@@ -920,17 +925,13 @@ class TestTheResample:
         self._selected_and_scored(system, sys_selector, fitness)
 
         fits = self._spy_fits(monkeypatch)
-        for scoped in (False, True):
+        for arguments, expected in (({'resample': True}, {'u'}), ({}, {'u', 'v'})):
             del fits[:]
             system.vals['u'].right_part_selected = False
             with warnings.catch_warnings():
                 warnings.simplefilter('ignore')
-                if scoped:
-                    with rps.resample_scope():
-                        sys_selector.apply(system, {})
-                else:
-                    sys_selector.apply(system, {})
-            assert set(fits) == ({'u'} if scoped else {'u', 'v'}), scoped
+                sys_selector.apply(system, arguments)
+            assert set(fits) == expected, arguments
 
     def test_a_system_with_nothing_degenerate_is_untouched(self, uv_pool, monkeypatch):
         """No declines: no draw, no selection, no scoring -- the random
@@ -1155,7 +1156,7 @@ class TestTheOuterCap:
         """``simplify_equation`` reports a rewrite on every pass, so the cap is
         reached: the candidate is declined -- never let out as it stood, the
         state the cap break used to accept."""
-        monkeypatch.setattr(rps, 'RPS_OUTER_MAX_ITER', 3)
+        monkeypatch.setattr(equation_target_selection, 'RPS_OUTER_MAX_ITER', 3)
         passes = []
 
         def endless_rewrite(self, objective):
@@ -1180,7 +1181,7 @@ class TestTheOuterCap:
         derivative now ends declined, whichever way the next pass goes -- and
         with the derivative back in the target: the in-place strip is undone,
         as the cap declines the candidate as it came in."""
-        monkeypatch.setattr(rps, 'RPS_OUTER_MAX_ITER', 1)
+        monkeypatch.setattr(equation_target_selection, 'RPS_OUTER_MAX_ITER', 1)
 
         def stripping_rewrite(self, objective):
             target = objective.target
@@ -1213,8 +1214,8 @@ class TestTheOuterCap:
         ``du = c*v``; the entry label comes back to the same two rewrites and
         is declined at the cap again. With the full budget it converges, on
         the same Term objects."""
-        budget = rps.RPS_OUTER_MAX_ITER
-        monkeypatch.setattr(rps, 'RPS_OUTER_MAX_ITER', 2)
+        budget = equation_target_selection.RPS_OUTER_MAX_ITER
+        monkeypatch.setattr(equation_target_selection, 'RPS_OUTER_MAX_ITER', 2)
         eq = _translated_u_equation(uv_pool,
                                     f'0.5 * {U_TOKEN} * {V_TOKEN} + 0.3 * {DU} + 0.0 = {U_DU}')
         before, names, label = _objects(eq), [t.name for t in eq.structure], eq.terms_labels
@@ -1234,7 +1235,7 @@ class TestTheOuterCap:
             assert [t.name for t in eq.structure] == names
             assert eq.terms_labels == label
 
-        monkeypatch.setattr(rps, 'RPS_OUTER_MAX_ITER', budget)
+        monkeypatch.setattr(equation_target_selection, 'RPS_OUTER_MAX_ITER', budget)
         eq.right_part_selected = False
         _apply(eq)
         assert not rps._rps_declined(eq)
@@ -1257,7 +1258,7 @@ class TestTheOuterCap:
         term rewritten in place leaves with no saved evaluation of its
         rewritten form."""
         from epde.structure.main_structures import Equation, Term
-        monkeypatch.setattr(rps, 'RPS_OUTER_MAX_ITER', 2)
+        monkeypatch.setattr(equation_target_selection, 'RPS_OUTER_MAX_ITER', 2)
         eq = _translated_u_equation(uv_pool, f'0.5 * {U_TOKEN} * {V_TOKEN} + 0.0 = {U_TOKEN}')
         # Room for a third term: the validator adds its draw, replacing none.
         eq.metaparameters['max_terms_number']['value'] = 3
@@ -1285,7 +1286,7 @@ class TestTheOuterCap:
                 # The term ``u`` dropped. This pass evaluated the reduced
                 # ``u*v``: its evaluation saved under the reduced label, as
                 # ``Term.evaluate`` saves it on a cache miss.
-                uv_term.saved[False], uv_term.saved_as[False] = True, uv_term.factors_labels
+                uv_term.saved[False], uv_term.saved_as[False] = True, term_value_key(uv_term)
                 objective.structure = [t for t in objective.structure if t is not u_term]
                 objective._invalidate_label_cache()
             objective.reset_for_structure_change()
@@ -1314,14 +1315,14 @@ class TestTheOuterCap:
             _assert_declined(eq)
             assert _same_objects(eq, objects) and eq.terms_labels == label
             assert eq.target is installed and installed.contains_deriv('u')
-            assert uv_term.saved_as[False] in (None, uv_term.factors_labels)
+            assert uv_term.saved_as[False] in (None, term_value_key(uv_term))
 
     def test_a_form_simplify_would_rewrite_is_never_placed(self, uv_pool, monkeypatch,
                                                            no_draws):
         """With a one-pass budget the ratio-fit scrub's rewrite cannot be
         selected again: the candidate is declined, not placed carrying the
         multiple of its target (``5.715 du/dx0 = du/dx0*x_0^2``)."""
-        monkeypatch.setattr(rps, 'RPS_OUTER_MAX_ITER', 1)
+        monkeypatch.setattr(equation_target_selection, 'RPS_OUTER_MAX_ITER', 1)
         eq = _translated_u_equation(uv_pool, f'0.5 * {V_TOKEN} + 0.3 * {U_DU} + 0.0 = {DU}')
         _stub_fit_by_target(monkeypatch, {DU})
         _apply(eq)

@@ -148,12 +148,93 @@ class TestDetect:
         phi = rng.uniform(0, 2 * np.pi, 500)
         assert IT.detect([np.sin(phi) + 1e-6 * rng.standard_normal(500), np.cos(phi)]) == []
 
+    @pytest.mark.parametrize('case', ['independent', 'circle', 'off_sample', 'other_scale', 'nonfinite'])
+    def test_advisory_rank_check_agrees_with_full_detection(self, case, heading, monkeypatch):
+        rng = np.random.default_rng(42)
+        phase = rng.uniform(-np.pi, np.pi, 6144)
+        c, s = np.cos(phase), np.sin(phase)
+        fields = [{'c': c, 's': s}]
+        if case in ('independent', 'other_scale'):
+            s[:] = rng.normal(size=s.size)
+        if case == 'other_scale':
+            # The first record alone has full numerical rank. A much larger
+            # field scale on the second changes the full column normalization.
+            fields.append({'c': 1e12 * c, 's': 1e12 * c})
+        if case == 'off_sample':
+            s[1] += 0.1
+        if case == 'nonfinite':
+            s[1] = np.nan
+
+        class Manager:
+            ndim = 1
+            trajecatoryIDs = range(len(fields))
+            raw_fields = staticmethod(fields.__getitem__)
+
+        pool, _ = heading
+        expected = IT._observed_identities(pool, Manager())[2]
+        assert bool(expected) == (case in ('circle', 'nonfinite', 'other_scale'))
+        if case == 'independent':
+            def unexpected_dense_solve(*args, **kwargs):
+                pytest.fail('A full-rank witness should avoid the dense design')
+            monkeypatch.setattr(IT, 'detect', unexpected_dense_solve)
+        assert IT._observed_identities(pool, Manager(), advisory=True)[2] == expected
+
 
 # ---------------------------------------------------------------------------
 # 3. The rule on a heading pool.
 # ---------------------------------------------------------------------------
 
 class TestRule:
+
+    @staticmethod
+    def _bind(search, *, on_circle):
+        t = np.linspace(0, 20, 200)
+        phase = _phi(t)[0]
+        s = np.sin(phase) if on_circle else np.sin(phase) + 0.02 * t
+        data = epde.TrajectoryData({'t': t}, {'c': np.cos(phase), 's': s})
+        search.create_pool(data, max_deriv_order=(1,))
+
+    def test_shared_pool_reuses_each_contexts_verdict_until_rebind(self, heading, monkeypatch):
+        pool, _ = heading
+        terms = _terms(pool, f'1.0 * s{{power: 2.0}} + 0.0 = {DC}')
+        builds = []
+        original_build = IT._build
+
+        def count(pool, manager, **options):
+            builds.append(manager)
+            return original_build(pool, manager, **options)
+
+        monkeypatch.setattr(IT, '_build', count)
+        options = dict(default_preprocessor_type='FD', system_rps_params={'invariant_terms': 'refuse'})
+        with _search(**options) as first, _search(**options) as second:
+            self._bind(first, on_circle=True)
+            self._bind(second, on_circle=False)
+            a, b = first._evaluation_context, second._evaluation_context
+            for owner, expected in ((a, True), (b, False), (a, True), (b, False)):
+                assert IT.refused(_Owner(pool), terms, context=owner) == [expected]
+            assert builds == [a.manager, b.manager]
+            self._bind(first, on_circle=False)
+            assert IT.refused(_Owner(pool), terms, context=a) == [False]
+            assert IT.refused(_Owner(pool), terms, context=b) == [False]
+            first.close()
+            assert not a.invariant_rules and not a.invariant_warnings
+            assert IT.rule(pool, context=b) is None
+            assert builds == [a.manager, b.manager, a.manager]
+
+    def test_each_keep_search_can_report_the_same_identity_once(self, heading):
+        pool, _ = heading
+        with _search(default_preprocessor_type='FD') as first, _search(default_preprocessor_type='FD') as second:
+            self._bind(first, on_circle=True)
+            self._bind(second, on_circle=True)
+            a, b = first._evaluation_context, second._evaluation_context
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter('always')
+                for owner in (a, b, a, b):
+                    IT.suggest_refuse(pool, owner.manager)
+            assert len(caught) == 2
+            messages = [str(w.message) for w in caught]
+            assert messages[0] == messages[1] and " = 'refuse'" in messages[0]
+            assert a.invariant_warnings == b.invariant_warnings == {messages[0]}
 
     def test_the_pool_has_the_unit_circle(self, heading):
         _, rule = heading
@@ -294,9 +375,34 @@ def test_no_fitted_equation_holds_a_refused_term(monkeypatch):
     assert any(seen), 'the fit met no term to refuse; the test would pass vacuously'
     assert refused == []
     assert any("invariant_terms='refuse': the data satisfy" in m for m in caught)
+    assert not any('next plain-mode search' in m for m in caught)
 
 
-def test_keep_equals_the_fit_without_the_key():
-    a, _, _, _ = _run(1)
-    b, _, _, _ = _run(1, system_rps_params={'invariant_terms': 'keep'})
+def test_keep_reports_the_identity_and_preserves_the_fit(monkeypatch):
+    a, _, default_messages, _ = _run(1)
+    b, _, keep_messages, _ = _run(1, system_rps_params={'invariant_terms': 'keep'})
     assert a == b
+    for messages in (default_messages, keep_messages):
+        hints = [m for m in messages if "set system_rps_params['invariant_terms'] = 'refuse'" in m]
+        assert len(hints) == 1
+        assert "s**2 + c**2 - 1 = 0" in hints[0] or "c**2 + s**2 - 1 = 0" in hints[0]
+    monkeypatch.setattr(IT, 'suggest_refuse', lambda pool, manager: None)
+    without_hint, _, _, _ = _run(1)
+    assert a == without_hint
+
+
+def test_keep_hint_requires_an_identity_shared_by_the_recordings(heading):
+    pool, _ = heading
+    phase = np.linspace(0, 5, 80)
+
+    class Manager:
+        ndim = 1
+        trajecatoryIDs = (1, 2)
+
+        def raw_fields(self, radius):
+            return {'c': radius * np.cos(phase), 's': radius * np.sin(phase)}
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        IT.suggest_refuse(pool, Manager())
+    assert not caught

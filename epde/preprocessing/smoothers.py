@@ -14,8 +14,6 @@ import numpy as np
 import torch
 
 
-import epde.globals as global_var
-
 class AbstractSmoother(ABC):
     def __init__(self, *args, **kwargs):
         pass

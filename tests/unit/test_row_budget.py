@@ -710,17 +710,16 @@ class TestVcoefMicroscale:
 
         # a configured stride applies to every domain of its search, so the
         # unthinned box comes from a search without a budget. Constructing it
-        # gives it a separate cache, so the lattice's entry is put back: without
-        # that the box's modes would be computed on an empty cache and a key
-        # that named only the shape would go unnoticed.
+        # gives it a separate cache. Seed the entry after binding the unstrided
+        # rows so a key that names only the shape would hit the lattice entry.
         lattice_entries = dict(global_var.vc_modes_cache)
         assert lattice_entries
         search = _search()
-        global_var.vc_modes_cache.update(lattice_entries)
         grids = _grids(slow_shape)
         slow = search.createTrajectory({'u': np.sin(2 * grids)},
                                        _domain(search, slow_shape, BW_1D, domain_id=1), cache_id=0)[1]
         search.create_pool(data=[slow], max_deriv_order=(1,))
+        global_var.vc_modes_cache.update(lattice_entries)
         assert slow._domain.evaluation_stride is None and tuple(int(n) for n in slow.inner_shape) == (rows,)
         k_slow = resolve_vc_modes_from_input((rows,), main_var='u', sample_key=0, k_max=50)
         cached = slow.get(('u', (1.0,)))

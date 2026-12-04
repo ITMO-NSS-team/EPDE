@@ -21,6 +21,7 @@ kept lazy (inside the bodies that use it) to avoid a circular import:
 globals.py imports utilities from supplementary at module top level.
 """
 from functools import partialmethod
+from epde.structure.evaluation_rows import accepts_context, resolve_context
 import warnings
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
@@ -443,7 +444,7 @@ def taylor_microscale(field: np.ndarray, grid_shape, axis: int,
     return float(np.sqrt(num / den))
 
 
-def _cached_primary_var_names() -> list:
+def _cached_primary_var_names(context=None, sample_key=0) -> list:
     """List bare variable labels currently in ``global_var.tensor_cache``.
 
     Bare labels are entries with no ``/`` or ``^`` -- ``u``, ``v``, ``p``,
@@ -451,7 +452,12 @@ def _cached_primary_var_names() -> list:
     Returns ``[]`` when the cache is uninitialised or empty.
     """
     import epde.globals as _gv
-    tc = getattr(_gv, 'tensor_cache', None)
+    if context is None:
+        tc = getattr(_gv, 'tensor_cache', None)
+    elif sample_key in context.manager.trajecatoryIDs:
+        tc = context.manager[sample_key]._cache
+    else:
+        return []
     if tc is None:
         return []
     try:
@@ -469,7 +475,7 @@ def _cached_primary_var_names() -> list:
     return out
 
 
-def _vc_cache_key(grid_shape, main_var, sample_key, lattice=None):
+def _vc_cache_key(grid_shape, main_var, sample_key, lattice=None, *, k_min=2, k_max=6):
     """``vc_modes_cache`` key of one basis resolution. The trajectory is part
     of it: the resolution reads THAT trajectory's field, and without the key
     the first same-shape trajectory resolved fixed ``K`` for all of them, so
@@ -477,17 +483,22 @@ def _vc_cache_key(grid_shape, main_var, sample_key, lattice=None):
 
     ``lattice``: ``(stride, box_shape)`` under a row budget. The lattice
     shape alone does not identify the field -- every long record thins to
-    about the same row count -- so the key names the box it was taken from."""
-    return ((tuple(int(n) for n in grid_shape), main_var, 0 if sample_key is None else sample_key)
-            + (() if lattice is None else (lattice,)) + ('vc',))
+    about the same row count -- so the key names the box it was taken from.
+    Custom bounds qualify the cached resolution. Default bounds retain the
+    original key used by existing caches."""
+    key = (tuple(int(n) for n in grid_shape), main_var, 0 if sample_key is None else sample_key)
+    if lattice is not None:
+        key += (lattice,)
+    if (k_min, k_max) != (2, 6):
+        key += ((k_min, k_max),)
+    return key + ('vc',)
 
 
 def resolve_vc_modes_from_input(grid_shape, main_var=None, sample_key: int = 0,
-                                k_max: int = 6, k_min: int = 2):
+                                k_max: int = 6, k_min: int = 2, *, context=None):
     """One-shot resolve of per-axis varying-coefficient basis modes ``K_d``
-    from the cached source variable's Taylor microscale, cached per
-    ``(grid_shape, main_var, sample_key)`` so every candidate equation in one
-    run shares the SAME basis resolution on a given trajectory.
+    from the cached source variable's Taylor microscale. Equations on the
+    same trajectory and grid share the resolution for their lattice and bounds.
 
     ``K_d = min(clip(ceil(n_d / lambda_d) + 1, k_min, k_max), n_d)``: roughly
     one cosine mode per coherence length along axis ``d``, ``+1`` for the
@@ -502,18 +513,20 @@ def resolve_vc_modes_from_input(grid_shape, main_var=None, sample_key: int = 0,
     then falls back to a fixed resolution).
     """
     import epde.globals as _gv
+    context = resolve_context(context)
+    manager = context.manager if context is not None else getattr(_gv, 'samples_manager', None)
     sample_key = 0 if sample_key is None else sample_key
     # Under a row budget the cached field is a lattice of the box: np.gradient
     # on it would be a coarser scheme. The microscale is taken from the whole
     # box, as without the budget, and expressed in lattice steps.
     try:
-        domain = _gv.samples_manager[sample_key]._domain
+        domain = manager[sample_key]._domain
         stride = domain.evaluation_stride
     except Exception:
         stride = None
     lattice = None if stride is None else (stride, tuple(int(n) for n in domain.box_shape))
-    key = _vc_cache_key(grid_shape, main_var, sample_key, lattice)
-    cache = getattr(_gv, 'vc_modes_cache', None)
+    key = _vc_cache_key(grid_shape, main_var, sample_key, lattice, k_min=k_min, k_max=k_max)
+    cache = context.vc_modes_cache if context is not None else getattr(_gv, 'vc_modes_cache', None)
     if cache is None:
         return None
     if key in cache:
@@ -522,7 +535,7 @@ def resolve_vc_modes_from_input(grid_shape, main_var=None, sample_key: int = 0,
     if main_var is not None:
         var_names = [main_var]
     else:
-        var_names = _cached_primary_var_names()
+        var_names = _cached_primary_var_names(context, sample_key)
     if not var_names:
         return None
 
@@ -533,10 +546,10 @@ def resolve_vc_modes_from_input(grid_shape, main_var=None, sample_key: int = 0,
         try:
             # raise RuntimeError('FIX FURTHER CODE!!!')
             if stride is None:
-                temp = _gv.samples_manager.get((var, (1.0,)), 0) # , sample_key=sample_key
-                field, shape = temp[sample_key], grid_shape
+                fields = manager.get((var, (1.0,)), sample_key=sample_key)
+                field, shape = fields[sample_key], grid_shape
             else:
-                field = _gv.samples_manager.box_field(var, sample_key)
+                field = manager.box_field(var, sample_key)
                 shape = tuple(int(n) for n in domain.box_shape)
         except Exception:
             continue
@@ -564,13 +577,13 @@ def resolve_vc_modes_from_input(grid_shape, main_var=None, sample_key: int = 0,
     return result
 
 
-def _warn_vc_fallback(grid_shape, main_var, sample_key, modes):
+def _warn_vc_fallback(grid_shape, main_var, sample_key, modes, context=None):
     """Say that the basis resolution fell back to a fixed ``K``, once per
     basis-cache key. The marker lives in ``vc_modes_cache`` itself so it is
     reset with it, per search, instead of silencing a later search. An EPDE
     category: ``init_verbose`` ignores every plain warning process-wide."""
     import epde.globals as _gv
-    cache = getattr(_gv, 'vc_modes_cache', None)
+    cache = context.vc_modes_cache if context is not None else getattr(_gv, 'vc_modes_cache', None)
     marker = _vc_cache_key(grid_shape, main_var, sample_key)[:-1] + (
         'vc_fallback_warned',)
     if cache is not None:
@@ -651,7 +664,7 @@ class VaryingCoefSetup:
 
     def __init__(self, X, y, sample_weights, grid_shape, main_var: str = None, sample_key=None,
                  modes=None, k_max=None, freq_coef=None, eps_rel: float = 1e-6,
-                 fit_intercept: bool = True, mode_decouple=None):
+                 fit_intercept: bool = True, mode_decouple=None, *, context=None):
         grid_shape = tuple(int(n) for n in grid_shape)
         X = np.asarray(X, dtype=float)
         if X.ndim == 1:
@@ -665,7 +678,7 @@ class VaryingCoefSetup:
         X_aug = (np.hstack([X, np.ones((n_samples, 1))]) if fit_intercept
                  else X)
         # resolve_partial = partialmethod(self._resolve_modes, modes=modes, main_var=main_var, k_max=k_max)
-        modes = self._resolve_modes(modes, grid_shape, main_var, k_max, sample_key = sample_key)
+        modes = self._resolve_modes(modes, grid_shape, main_var, k_max, sample_key=sample_key, context=context)
         w = np.asarray(sample_weights, dtype=float).reshape(-1)
         Bvals, mode_k = self._basis_values(grid_shape, modes)
         G, Phiy, _, B = self._gram(X_aug, w, Bvals, mode_k, y=y)
@@ -700,7 +713,7 @@ class VaryingCoefSetup:
         return float(cls.FREQ_COEF)
 
     @classmethod
-    def _resolve_modes(cls, modes, grid_shape, main_var, k_max, sample_key: int = 0):
+    def _resolve_modes(cls, modes, grid_shape, main_var, k_max, sample_key: int = 0, *, context=None):
         # A length-n_d DCT-II has exactly n_d modes (k = 0..n_d-1): k = n_d is
         # a round-off column and k > n_d aliases a lower one, so K_d > n_d made
         # the per-feature mode block singular and the scores of even the exact
@@ -715,12 +728,14 @@ class VaryingCoefSetup:
 
         if k_max is None:
             k_max = int(cls.K_MAX)
-        resolved = resolve_vc_modes_from_input(grid_shape, main_var=main_var, k_max=k_max, sample_key=sample_key)   # , 
+        context = resolve_context(context)
+        resolved = resolve_vc_modes_from_input(grid_shape, main_var=main_var, k_max=k_max,
+                                              sample_key=sample_key, context=context)
         if resolved is not None:
             return clamp(resolved)
         # Fallback (no cached field): a modest fixed resolution per axis.
         fallback = clamp(min(int(k_max), 3) for _ in grid_shape)
-        _warn_vc_fallback(grid_shape, main_var, sample_key, fallback)
+        _warn_vc_fallback(grid_shape, main_var, sample_key, fallback, context)
         return fallback
 
     @staticmethod
@@ -1010,9 +1025,10 @@ class VaryingCoefSetup:
         return np.nan_to_num(scores)
 
 
+@accepts_context
 def vc_stability_total_lr(features, target, sample_weights, grid_shape,
                           main_var: str = None, fit_intercept: bool = True,
-                          sample_key=None):
+                          sample_key=None, *, context=None):
     """Equation-level varying-coefficient stability: the SUM over the equation's
     terms of the per-term ``score`` ``NC/gamma_0^2`` (biased non-constant energy;
     the ``gram_mode='vcoef'`` replacement for the inline ``total_lr``).
@@ -1029,7 +1045,7 @@ def vc_stability_total_lr(features, target, sample_weights, grid_shape,
         X = X[:, None]
     setup = VaryingCoefSetup(X, target, sample_weights, grid_shape,
                              main_var=main_var, fit_intercept=fit_intercept,
-                             sample_key=sample_key)
+                             sample_key=sample_key, context=context)
     return float(np.sum(setup.score(None)))
 
 

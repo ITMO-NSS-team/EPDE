@@ -6,6 +6,8 @@ in physical units. Instability is evaluated on each trajectory's grid.
 import numpy as np
 
 from epde.interface.search_config import active_config
+from epde.operators.common.fit_rules import _LIN_DEP_RTOL
+from epde.structure.evaluation_rows import fit_context_entry
 
 
 def joint_enabled(n_samples: int) -> bool:
@@ -86,30 +88,23 @@ class _FittedColumns:
         return self.targets, self.features
 
 
-def _context(samples, penalty_coeff, shapes=None):
+def _context(samples, penalty_coeff, shapes=None, *, evaluation_context=None):
     from epde.operators.common.objectives import FitContext
     return FitContext(g_fun_vals={key: weights for key, _X, _y, weights in samples},
                       data_shape=({key: np.asarray(y.shape, dtype=int)
                                    for key, _X, y, _w in samples}
                                   if shapes is None else
                                   {key: np.asarray(shape, dtype=int) for key, shape in shapes.items()}),
-                      penalty_coeff=penalty_coeff, for_rps=False)
+                      penalty_coeff=penalty_coeff, for_rps=False, evaluation_context=evaluation_context)
 
 
-def joint_subset_table(samples, *, discrepancy, subsets=None, weighting=None,
-                       penalty_coeff=0.2):
-    """Fit and score the specified supports with one vector across samples.
+def fit_joint_subsets(samples, *, subsets=None, weighting=None):
+    """Return ordered sample blocks, masks, physical coefficients and pooled rank flags.
 
-    Each block is ``(trajectory_key, X, y, raw_row_weights)``. Bit ``p`` selects
-    the intercept after the ``p`` feature columns. Returns
-    ``(discrepancy, amplification, p+1, coefficients, full_rank)`` in subset
-    order, or in bitmask order when ``subsets`` is omitted.
-
-    The weighted pooled design can be full rank even when each block is
-    singular. The SVD tests rank without squaring the condition number.
+    Bit p selects the intercept after p feature columns. Each support gets one
+    weighted least-squares solve on all recordings, even when individual
+    recordings cannot identify it.
     """
-    from epde.operators.common.objectives import Discrepancy
-    from epde.operators.common.right_part_selection import _LIN_DEP_RTOL
     samples = _samples(samples)
     p = samples[0][1].shape[1]
     width = p + 1
@@ -130,10 +125,6 @@ def joint_subset_table(samples, *, discrepancy, subsets=None, weighting=None,
     scaled = design / np.where(norms > 0, norms, 1.0)
     coefficients = np.zeros((len(masks), width))
     full_rank = np.zeros(len(masks), dtype=bool)
-    discrepancy_values = np.full(len(masks), np.inf)
-    amplification = np.full(len(masks), np.inf)
-    scorer = Discrepancy(discrepancy)
-    context = _context(samples, penalty_coeff)
     for position, mask in enumerate(masks):
         cols = [j for j in range(width) if (mask >> j) & 1]
         if not cols:
@@ -143,6 +134,22 @@ def joint_subset_table(samples, *, discrepancy, subsets=None, weighting=None,
         full = coefficients[position]
         full[cols] = solution / np.where(norms[cols] > 0, norms[cols], 1.0)
         full_rank[position] = rank == len(cols) and np.all(norms[cols] > 0)
+    return samples, masks, coefficients, full_rank
+
+
+def joint_subset_table(samples, *, discrepancy, subsets=None, weighting=None,
+                       penalty_coeff=0.2):
+    """Score each pooled fit and return discrepancy, amplification, width, coefficients and rank."""
+    from epde.operators.common.objectives import Discrepancy
+    samples, masks, coefficients, full_rank = fit_joint_subsets(
+        samples, subsets=subsets, weighting=weighting)
+    discrepancy_values = np.full(len(masks), np.inf)
+    amplification = np.full(len(masks), np.inf)
+    scorer = Discrepancy(discrepancy)
+    context = _context(samples, penalty_coeff)
+    for position, (mask, full) in enumerate(zip(masks, coefficients)):
+        if not mask:
+            continue
         view = _FittedColumns(samples, full)
         with np.errstate(divide='ignore', invalid='ignore', over='ignore'):
             discrepancy_values[position] = scorer.compute(view, context)
@@ -157,11 +164,12 @@ def joint_subset_table(samples, *, discrepancy, subsets=None, weighting=None,
                 ratio = numerator / denominator if denominator > 0 else np.inf
             ratios.append(ratio if np.isfinite(ratio) else np.inf)
         amplification[position] = float(np.mean(ratios))
-    return discrepancy_values, amplification, width, coefficients, full_rank
+    return discrepancy_values, amplification, coefficients.shape[1], coefficients, full_rank
 
 
+@fit_context_entry
 def joint_instability_table(samples, coefficients, shapes, *, main_var,
-                            penalty_coeff=0.2):
+                            penalty_coeff=0.2, equation=None, context=None):
     """Score each shared support on the original grids and row weights."""
     from epde.operators.common.objectives import Instability
     samples = _samples(samples)
@@ -169,7 +177,13 @@ def joint_instability_table(samples, coefficients, shapes, *, main_var,
         raise ValueError('joint instability needs one grid shape per trajectory.')
     if any(int(np.prod(shapes[key])) != y.size for key, _X, y, _w in samples):
         raise ValueError('joint instability grid shapes must match their trajectory rows.')
-    context = _context(samples, penalty_coeff, shapes)
+    fit_context = _context(samples, penalty_coeff, shapes, evaluation_context=context)
+    if active_config().objectives.instability_metric == 'vcoef_weak':
+        from epde.operators.common.objectives import _mean_of_sums
+        from epde.operators.common.weak_vcoef import equation_setup
+        setups = {key: equation_setup(equation, key, y, w, context=context) for key, _, y, w in samples}
+        return np.asarray([_mean_of_sums({key: setup.score(full != 0) for key, setup in setups.items()})
+                           if np.any(full[:-1]) else 1.0 for full in coefficients])
     scorer = Instability()
-    return np.asarray([scorer.compute(_FittedColumns(samples, full, main_var), context)
+    return np.asarray([scorer.compute(_FittedColumns(samples, full, main_var), fit_context)
                        for full in coefficients], dtype=float)

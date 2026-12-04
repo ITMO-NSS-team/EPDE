@@ -24,7 +24,7 @@ import numpy as np
 import torch
 
 import epde.globals as global_var
-import epde.optimizers.moeadd.solution_template as moeadd
+from epde.structure.mating import CrossoverParticipant, CrossoverSelectionCounter
 
 from epde import _loop_stats
 from epde.decorators import HistoryExtender, BoundaryExclusion
@@ -35,7 +35,8 @@ from epde.preprocessing.domain_pruning import DomainPruner
 from epde.structure.encoding import Chromosome
 from epde.structure.factor import Factor
 from epde.structure.structure_template import ComplexStructure, check_uniqueness, _deepcopy_slots
-from epde.structure.evaluation_rows import current_rows, slot_of, term_columns
+from epde.structure.evaluation_rows import (accepts_context, call_with_context, current_rows,
+                                            resolve_context, slot_of, term_columns, term_value_key)
 from epde.supplementary import filter_powers, normalize_ts, population_sort, flatten, rts, exp_form, minmax_normalize, retry_until_unique
 
 
@@ -243,60 +244,40 @@ class Term(ComplexStructure):
         else:
             raise ValueError('Described variable marker shall be a family label (i.e. "u") of "False"')
 
+    @accepts_context
     @_loop_stats.timed('Term.evaluate')
     def evaluate(self, grids: Union[List[np.ndarray], Dict[int, List[np.ndarray]]] = None,
-                 slot: str = None) -> Dict[int, np.ndarray]:
+                 slot: str = None, *, context=None) -> Dict[int, np.ndarray]:
         """The term's column per trajectory.
 
         Strong rows (the default): the pointwise values on the interior box, flattened. Weak rows
         (``domain.evaluation_form='weak'``): the term's weak column on the window of equation slot ``slot``
         (the variable the equation explains). Every slot has its own window, so in weak mode a call without
-        ``slot`` raises rather than guess which rows the caller pairs it with."""
-        # assert global_var.samples_manager is not None, 'Currently working only with connected cache'
+        ``slot`` raises rather than guess which rows the caller pairs it with. ``context`` selects the
+        bound trajectories and rows, with the active search as the default."""
         if grids is not None:
-            # FIX! grids are not used in the process...
             raise NotImplementedError("Trying to call Term.evaluate(grids != None), which is not yet implemented.")
-        rows = current_rows()
+        context = resolve_context(context)
+        rows = current_rows(context)
         if rows is not None:
             if slot is None:
                 raise RuntimeError(
                     f"Term.evaluate() of {self.name} without an equation slot under "
                     f"domain.evaluation_form='{rows.form}': measurement rows are set per slot. Pass "
                     'slot=<equation>.main_var_to_explain.')
-            return rows.columns(self, slot)
+            return call_with_context(rows.columns, context, self, slot)
 
-        if self.saved[False] or (self.factors_labels, False) in global_var.samples_manager:
-            values = global_var.samples_manager.get(self.factors_labels, normalized=False,
-                                                    saved_as=self.saved_as[False])
-            values = {key: value.reshape(-1) for key, value in values.items()}
-            return values
+        key = term_value_key(self)
+        manager = context.manager if context is not None else global_var.samples_manager
+        cached = (key, False) in manager
+        if cached:
+            values = manager.get(key, normalized=False)
         else:
-            values = super().evaluate()
-            # if normalize:
-            # # As normalize is always false, the block seems to be depricated ()
-            #     # value = (value - np.mean(value)) / np.std(value)
-            #     # value = value / np.linalg.norm(value, 2)
-            #     # value = minmax_normalize(value)
-            #     value = 2 * (value - value.min()) / (value.max() - value.min()) - 1
-
-                # value = np.ones_like(value)
-                # for factor in self.structure:
-                #     factor_value = factor.evaluate()
-                #     factor_value_normalized = minmax_normalize(factor_value)
-                #     value *= factor_value_normalized
-            if grids is None:
-                # Cache key is (factors_labels, normalize). factors_labels is a
-                # frozenset of Factor.structural_label, which already
-                # bucket-quantizes continuous params, so the cached product
-                # applies to every term sharing this signature regardless of
-                # how many params each individual factor carries. The legacy
-                # len(factor.params)==1 gate predated the structural-label
-                # quantization and was overly conservative.
-                self.saved[False] = global_var.samples_manager.add(self.factors_labels, values, normalized=False)
-                if self.saved[False]:
-                    self.saved_as[False] = self.factors_labels
-            values = {key: value.reshape(-1) for key, value in values.items()}
-            return values
+            values = super().evaluate(context=context)
+            cached = manager.add(key, values, normalized=False)
+        self.saved[False] = cached
+        self.saved_as[False] = key if cached else None
+        return {record: value.reshape(-1) for record, value in values.items()}
 
     def filter_tokens_by_right_part(self, reference_target, equation, equation_position,
                                     max_retries: int = 100):
@@ -514,6 +495,7 @@ _EQ_STATE_GROUPS = (
         ('_fitness_value', None),
         ('_record_wape', None),
         ('_record_instability', None),
+        ('_plain_fit_generation', None),
         ('stability_calculated', False),
         ('_coefficients_stability', None),
         ('complexity_calculated', False),
@@ -531,7 +513,8 @@ _EQ_STATE_GROUP_SLOTS = {name: slots for name, slots in _EQ_STATE_GROUPS}
 #   '_plain_genes' -- ``system_rps_mode='plain'``: ``{'target': signature}``,
 #                     the ``factors_labels`` of the term the equation is solved
 #                     for. None outside plain mode.
-_EQ_GENOTYPE_SLOTS = ('_plain_genes',)
+#   '_fit_search_identity' -- native optimizer and right-part selection mode.
+_EQ_GENOTYPE_SLOTS = ('_plain_genes', '_fit_search_identity')
 
 
 class Equation(ComplexStructure):
@@ -547,12 +530,12 @@ class Equation(ComplexStructure):
                  '_target_term', 'right_part_selected', '_weights_final', 'weights_final_evald',
                  '_weights_internal', 'weights_internal_evald', 'fitness_calculated', 'stability_calculated', 'aic_calculated',
                  'complexity_calculated',
-                 '_fitness_value', '_record_wape', '_record_instability', '_coefficients_stability',
-                 '_aic', '_complexity_value', 'metaparameters', 'main_var_to_explain',
+                 '_fitness_value', '_record_wape', '_record_instability', '_plain_fit_generation',
+                 '_coefficients_stability', '_aic', '_complexity_value', 'metaparameters', 'main_var_to_explain',
                  '_eval_cache', '_cached_sw_weights', '_cached_vc_score',
                  '_cached_alt_instability',
                  '_terms_labels_cache', '_terms_labels_without_power_cache',
-                 '_gram_super', '_plain_genes'] # , '_solver_form'
+                 '_gram_super', '_plain_genes', '_fit_search_identity'] # , '_solver_form'
 
 
     def __init__(self, pool: TFPool, basic_structure: Union[list, tuple, set], var_to_explain: str = None,
@@ -595,6 +578,7 @@ class Equation(ComplexStructure):
         super().__init__(interelement_operator)
         self._target_term = None   # identity-tracked right-part target (see ``target`` property)
         self._plain_genes = None   # genotype, see _EQ_GENOTYPE_SLOTS
+        self._fit_search_identity = None
         self.reset_state()
 
         if metaparameters is None:
@@ -955,8 +939,9 @@ class Equation(ComplexStructure):
                 if idx != tgt and self.weights_internal[self.weight_index(idx, tgt)] != 0]
 
     @_loop_stats.timed('Equation.evaluate')
-    def evaluate(self, *, active_only: bool = False) -> Tuple[Dict[int, np.ndarray],
-                                                              Union[None, Dict[int, np.ndarray]]]:
+    @accepts_context
+    def evaluate(self, *, active_only: bool = False, context=None) -> Tuple[Dict[int, np.ndarray],
+                                                                            Union[None, Dict[int, np.ndarray]]]:
         """Evaluate the equation into ``(target, features)``, per trajectory.
 
         ``target`` holds the LHS term's values; ``features`` is the design
@@ -972,25 +957,35 @@ class Equation(ComplexStructure):
         that ``objectives._extract_coefs_intercept`` masks ``weights_final``
         down to.
 
-        Caching policy: only the default, wide result is memoized, keyed on
-        ``target_idx``. The ``active_only`` branch reads ``weights_internal``
-        and callers update the weights between successive calls, so caching it
+        Only the default, wide result is memoized, keyed on ``target_idx``
+        within the current data and row generation. The ``active_only`` branch
+        reads ``weights_internal`` and callers update the weights between successive calls, so caching it
         would hand back a stale column mask. The wide path is weight-independent
         and is where the hits are -- the sparsity step and the fitness fillers
         both take it within one fitness invocation. The fitness hosts drop the
         memo once they have scored (:meth:`release_eval_cache`).
         """
+        context = resolve_context(context)
+        generation = context.generation if context is not None else None
         tgt = self.target_idx          # identity-derived position, captured once
         cacheable = not active_only
-        if cacheable and hasattr(self, '_eval_cache') and tgt in self._eval_cache:
-            return self._eval_cache[tgt]
+        memo = getattr(self, '_eval_cache', None) or {}
+        cached_columns = memo.get(generation)
+        if cacheable:
+            if cached_columns is None:
+                cached_columns = {}
+                self._eval_cache = {generation: cached_columns}
+            elif tgt in cached_columns:
+                return cached_columns[tgt]
+        elif memo and cached_columns is None:
+            self.release_eval_cache()
 
-        slot = slot_of(self)
-        targets = term_columns(self.target, slot)
+        slot = slot_of(self, context)
+        targets = term_columns(self.target, slot, context)
 
         feature_indexes = self._feature_indexes(active_only, tgt)
         if len(feature_indexes) > 0:
-            feats_list = [term_columns(self.structure[idx], slot) for idx in feature_indexes]
+            feats_list = [term_columns(self.structure[idx], slot, context) for idx in feature_indexes]
 
             samples_by_features: Dict[int, List[np.ndarray]] = dict()
             for feat_idx in range(len(feats_list)):
@@ -1025,12 +1020,11 @@ class Equation(ComplexStructure):
 
         result = (targets, features)
         if cacheable:
-            if not hasattr(self, '_eval_cache'):
-                self._eval_cache = {}
-            self._eval_cache[tgt] = result
+            cached_columns[tgt] = result
         return result
 
-    def residual(self, *, active_only: bool = False) -> Dict[int, np.ndarray]:
+    @accepts_context
+    def residual(self, *, active_only: bool = False, context=None) -> Dict[int, np.ndarray]:
         """``target - (features @ coefs + intercept)``, one 1-D array per
         trajectory.
 
@@ -1062,7 +1056,7 @@ class Equation(ComplexStructure):
         Not memoized, for the reason ``evaluate`` does not cache its narrow
         branch: the weights move between calls.
         """
-        targets, features = self.evaluate(active_only=active_only)
+        targets, features = call_with_context(self.evaluate, context, active_only=active_only)
         weights = self.weights_final
         intercept = weights[-1]
         if features is None:
@@ -1254,6 +1248,8 @@ class Equation(ComplexStructure):
         new_equation.fitness_calculated = self.fitness_calculated
         new_equation._record_wape = getattr(self, '_record_wape', None)
         new_equation._record_instability = getattr(self, '_record_instability', None)
+        new_equation._plain_fit_generation = getattr(self, '_plain_fit_generation', None)
+        new_equation._fit_search_identity = getattr(self, '_fit_search_identity', None)
         new_equation.stability_calculated = self.stability_calculated
         new_equation.complexity_calculated = getattr(self, 'complexity_calculated', False)
         new_equation.aic_calculated = self.aic_calculated
@@ -1694,7 +1690,7 @@ def check_metaparameters(metaparameters: dict):
     return True
 
 
-class SoEq(moeadd.MOEADDSolution):
+class SoEq(CrossoverParticipant):
     def __init__(self, pool: TFPool, metaparameters: dict) -> None:
         '''
         Top-level solution gene: a system of one Equation per variable.
@@ -1719,7 +1715,6 @@ class SoEq(moeadd.MOEADDSolution):
         self.metaparameters = metaparameters
         self.tokens_for_eq = TFPool(pool.families_demand_equation)
         self.tokens_supp = TFPool(pool.families_equationless)
-        self.moeadd_set = False
 
         self.vars_to_describe = [token_family.variable for token_family in self.tokens_for_eq.families]
 
@@ -1791,10 +1786,9 @@ class SoEq(moeadd.MOEADDSolution):
         from epde.eq_mo_objectives import equation_fitness, equation_terms_stability
         from epde.interface.search_config import active_config
         if active_config().objectives.multisample_discrepancy == 'per_record':
-            from epde.eq_mo_objectives import RecordFitness
+            from epde.eq_mo_objectives import RecordObjectives
             import epde.globals as global_var
-            self.set_objective_functions([RecordFitness(global_var.samples_manager.trajecatoryIDs),
-                                          equation_terms_stability])
+            self.set_objective_functions([RecordObjectives(global_var.samples_manager.trajecatoryIDs)])
             return
         # Both objectives return per-equation tuples when called without an
         # equation_key (flattened by ``obj_fun``), so no per-variable
@@ -1860,15 +1854,14 @@ class SoEq(moeadd.MOEADDSolution):
 
         self.vals = Chromosome(structure, params={key: val for key, val in self.metaparameters.items()
                                                   if val['optimizable']})
-        moeadd.MOEADDSolution.__init__(self, self.vals, self.obj_funs)
-        self.moeadd_set = True
+        self.crossover_selected_times = CrossoverSelectionCounter()
 
     @property
     def obj_fun(self):
         return np.array(flatten([func(self) for func in self.obj_funs]))
 
     def __call__(self):
-        assert self.moeadd_set, 'The structure of the equation is not defined, therefore no moeadd operations can be called'
+        assert hasattr(self, 'vals'), 'Create the system before evaluating it'
         return self.obj_fun
 
     @property
@@ -1888,7 +1881,7 @@ class SoEq(moeadd.MOEADDSolution):
         return form
 
     def __eq__(self, other):
-        assert self.moeadd_set, 'The structure of the equation is not defined, therefore no moeadd operations can be called'
+        assert hasattr(self, 'vals'), 'Create the system before comparing it'
         return (all([any([other_elem == self_elem for other_elem in other.vals]) for self_elem in self.vals]) and
                 all([any([other_elem == self_elem for self_elem in self.vals]) for other_elem in other.vals]) and
                 len(other.vals) == len(self.vals))  # or all(np.isclose(self.obj_fun, other.obj_fun)
@@ -1920,8 +1913,6 @@ class SoEq(moeadd.MOEADDSolution):
     _SHARED_ON_COPY = ('tokens_for_eq', 'tokens_supp')
 
     def __deepcopy__(self, memo=None):
-        # SoEq has no own __slots__; the helper iterates the inherited
-        # (likely empty) ABC slots harmlessly. Then carry the __dict__ over.
         new_struct = _deepcopy_slots(self, memo)
         for k, v in self.__dict__.items():
             setattr(new_struct, k, v if k in self._SHARED_ON_COPY else copy.deepcopy(v, memo))

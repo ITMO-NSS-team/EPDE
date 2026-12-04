@@ -15,7 +15,7 @@ The pieces:
     window-selection columns. ``ExternalDerivativesTokens`` stay refused: their tensors are differentiated
     after the domain mask and no full-grid tensor exists.
 - :class:`WeakRows`: per trajectory, the raw fields; per (trajectory, equation slot), the window plan. Term
-  columns are cached by (slot, ``Term.factors_labels``).
+  columns are cached by slot and the exact numerical term key.
 - :func:`build_weak_rows`: picks each slot's window once per fit (``weak_form.choose_window``).
 
 The selection library is the pool's data, derivative and grid tokens, each as a one-factor term at power 1.
@@ -43,15 +43,16 @@ import numpy as np
 
 from epde.evaluators import CustomEvaluator, simple_function_evaluator
 from epde.preprocessing import weak_form as WF
-from epde.structure.evaluation_rows import current_rows, slot_of, term_columns
+from epde.structure.evaluation_rows import (accepts_context, call_with_context, current_rows,
+                                            slot_of, term_columns, term_value_key)
 
 __all__ = ['WeakRows', 'weak_term', 'selection_library', 'product_library', 'build_weak_rows', 'axes_of',
            'active', 'slot_of', 'term_columns']
 
 
-def active() -> bool:
+def active(context=None) -> bool:
     """Whether the current fit integrates weakly over every axis."""
-    return getattr(current_rows(), 'form', None) == 'weak'
+    return getattr(current_rows(context), 'form', None) == 'weak'
 
 
 def _param(factor, name: str):
@@ -115,12 +116,12 @@ def weak_term(term, D: int, stored=frozenset()):
                 raise ValueError(f'grid token {factor.label} names axis {dim} of a {D}-axis grid.')
             coords[dim] += power
         elif isinstance(evaluator, CustomEvaluator) and not factor.is_deriv:
-            label = factor.structural_label
+            label = (factor.ftype, factor.cache_label)
             opaque.append(label)
             factors[label] = factor
         elif (not factor.is_deriv and evaluator is simple_function_evaluator and factor.ftype != 'grids'
               and not _is_data_family(factor.ftype, factor.variable, evaluator) and factor.label in stored):
-            label = factor.structural_label
+            label = (factor.ftype, factor.cache_label)
             opaque.append(label)
             factors[label] = factor
         else:
@@ -261,13 +262,15 @@ class WindowRows:
         """Unit row weights: the test function already weights each row's window."""
         return {key: np.ones(self._plan(key, slot).rows) for key in self.keys}
 
-    def _opaque_values(self, factor, key, shape=None) -> np.ndarray:
+    @accepts_context
+    def _opaque_values(self, factor, key, shape=None, *, context=None) -> np.ndarray:
         """The full-grid values of an opaque factor on trajectory ``key``."""
         evaluator = _inner_evaluator(factor.evaluator)
         if shape is None:
             shape = self.fields[key].shape
         if isinstance(evaluator, CustomEvaluator):
-            return np.broadcast_to(np.asarray(evaluator.full_grid(factor)[key], dtype=float), shape)
+            values = call_with_context(evaluator.full_grid, context, factor)
+            return np.broadcast_to(np.asarray(values[key], dtype=float), shape)
         power = _param(factor, 'power')
         values = np.asarray(self.tokens[key][factor.label], dtype=float)
         if values.shape != tuple(shape):
@@ -278,9 +281,10 @@ class WindowRows:
     def validate_symbolic(self, symbolic, slot):
         """Check that a symbolic column is admissible for this measurement."""
 
-    def columns(self, term, slot) -> Dict[Hashable, np.ndarray]:
+    @accepts_context
+    def columns(self, term, slot, *, context=None) -> Dict[Hashable, np.ndarray]:
         """The term's weak column on each trajectory's rows for ``slot``."""
-        cache_key = (slot, term.factors_labels)
+        cache_key = (slot, term_value_key(term))
         cached = self._columns.get(cache_key)
         if cached is not None:
             return cached
@@ -290,9 +294,9 @@ class WindowRows:
             wterm, factors = weak_term(term, fields.D, frozenset(self.tokens.get(key, {})))
             self.validate_symbolic(wterm, slot)
             plan = self._plan(key, slot)
-            for label, factor in factors.items():
-                fields.opaque[label] = self._opaque_values(factor, key)
             try:
+                for label, factor in factors.items():
+                    fields.opaque[label] = call_with_context(self._opaque_values, context, factor, key)
                 monos = wterm.monomials(psi_cap=plan.q)
                 M, _ = WF.weak_matrix([monos], [wterm.opaque], fields, plan.cut, plan.ms, plan.ss, plan.q)
             finally:
@@ -314,6 +318,40 @@ class WeakRows(WindowRows):
     """Full weak integration over every axis."""
 
     form = 'weak'
+
+    def varying_columns(self, term, slot, key, *, context=None):
+        """Physical coefficient-basis columns for one term or the unit intercept."""
+        from epde.preprocessing.weak_vcoef import basis_modes, expanded_column, field_modes
+        fields = self.fields[key]
+        plan = self._plan(key, slot)
+        if not hasattr(self, '_varying_modes'):
+            self._varying_modes, self._varying_columns = {}, {}
+        where = (key, slot)
+        if where not in self._varying_modes:
+            self._varying_modes[where] = field_modes(fields.values[slot])
+        modes = self._varying_modes[where]
+        label = None if term is None else term_value_key(term)
+        cache_key = (key, slot, label)
+        if cache_key not in self._varying_columns:
+            if term is None:
+                symbolic, factors = WF.WeakTerm([], (0,) * fields.D), {}
+                constant = np.ones(plan.rows)
+            else:
+                symbolic, factors = weak_term(term, fields.D, frozenset(self.tokens[key]))
+                constant = self.columns(term, slot, context=context)[key]
+            try:
+                for name, factor in factors.items():
+                    fields.opaque[name] = self._opaque_values(factor, key, context=context)
+                values = expanded_column(symbolic, fields, plan, modes, constant)
+            finally:
+                for name in factors:
+                    fields.opaque.pop(name, None)
+            # Continuous-frequency searches can visit arbitrarily many exact
+            # parameter values. Bound this optional per-fit design cache.
+            if len(self._varying_columns) >= 128:
+                self._varying_columns.pop(next(iter(self._varying_columns)))
+            self._varying_columns[cache_key] = values
+        return self._varying_columns[cache_key], np.array([0, *(k for _, k in basis_modes(modes))])
 
 
 def choose_slot_window(fields, library, targets, key, slot, trajectory_index, row_ok, window_gate, **options):

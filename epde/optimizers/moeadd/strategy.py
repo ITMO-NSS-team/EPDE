@@ -19,7 +19,8 @@ from epde.operators.multiobjective.selections import MOEADDSelection
 from epde.operators.multiobjective.variation import get_basic_variation
 from epde.operators.common.fitness import SolverFreeFitness, SolverBasedFitness
 from epde.operators.common.objectives import Complexity, Discrepancy, Instability
-from epde.operators.common.right_part_selection import RandomRHPSelector, EqRightPartSelector, SoEqRightPartSelector
+from epde.operators.common.equation_target_selection import EqRightPartSelector, RandomRHPSelector
+from epde.operators.common.system_target_selection import SoEqRightPartSelector
 
 from epde.operators.multiobjective.moeadd_specific import get_pareto_levels_updater, SimpleNeighborSelector, get_initial_sorter
 from epde.operators.common.sparsity import (LASSOSparsity, VWSRSparsity,
@@ -39,7 +40,7 @@ class MOEADDDirector(OptimizationPatternDirector):
                      sorter_params : dict = {}, pareto_combiner_params : dict = {},
                      pareto_updater_params : dict = {}, params : dict = None,
                      solver_backend : str = 'autograd', selection=None, level_updater=None,
-                     **kwargs):
+                     *, operator_defaults=None, **kwargs):
         # ``selection`` / ``level_updater`` replace MOEA/DD's mating selection
         # and its survival (``PopulationUpdater``) -- what another engine on the
         # same fitness, right-part selection and variation swaps out
@@ -55,7 +56,8 @@ class MOEADDDirector(OptimizationPatternDirector):
             sorter_params = params.get('sorter_params', sorter_params)
             pareto_combiner_params = params.get('pareto_combiner_params', pareto_combiner_params)
             pareto_updater_params = params.get('pareto_updater_params', pareto_updater_params)
-        add_kwarg_to_operator = partial(add_base_param_to_operator, target_dict = kwargs)
+        add_kwarg_to_operator = partial(
+            add_base_param_to_operator, target_dict=kwargs, operator_defaults=operator_defaults)
 
         def _resolved_second() -> str:
             """The second Pareto axis, resolved once for this assembly.
@@ -98,7 +100,7 @@ class MOEADDDirector(OptimizationPatternDirector):
         add_kwarg_to_operator(operator = selection)
         selection.set_suboperators({'neighborhood_selector' : neighborhood_selector})
 
-        variation = get_basic_variation(variation_params)
+        variation = get_basic_variation(variation_params, operator_defaults=operator_defaults)
 
         # right_part_selector = RandomRHPSelector()
         right_part_selector = EqRightPartSelector()
@@ -177,18 +179,19 @@ class MOEADDDirector(OptimizationPatternDirector):
         # warns if its pass budget runs out with a violation left.
         sys_rps_inner = SoEqRightPartSelector()
         sys_rps_inner.set_suboperators({'eq_right_part_selector': right_part_selector})
-        rps_cond = lambda x: any([not elem_eq.right_part_selected for elem_eq in x.vals])
-        sys_rps = OperatorCondition(sys_rps_inner, rps_cond)
+        sys_rps = OperatorCondition(sys_rps_inner, sys_rps_inner.needs_selection)
 
         # Separate mutation from population updater for better customization.
         initial_sorter = get_initial_sorter(right_part_selector = sys_rps, chromosome_fitness = fitness, 
-                                            sorter_params = sorter_params)
+                                            sorter_params = sorter_params, operator_defaults=operator_defaults)
         population_updater = get_pareto_levels_updater(right_part_selector = sys_rps, chromosome_fitness = fitness,
                                                        sparsity=sparsity_c,
                                                        constrained = False, mutation_params = mutation_params,
                                                        pl_updater_params = pareto_updater_params,
                                                        combiner_params = pareto_combiner_params,
-                                                       pl_updater = level_updater)
+                                                       pl_updater = level_updater,
+                                                       sector_mating=isinstance(selection, MOEADDSelection),
+                                                       operator_defaults=operator_defaults)
 
         self.builder = add_sequential_operators(self.builder, [('initial_sorter', initial_sorter),
                                                                # ('pareto_updater_initial', population_updater),

@@ -74,17 +74,8 @@ def test_frequencies_within_tolerance_still_compare_equal(freq):
 
 @pytest.mark.parametrize('freq', INTERVALS)
 def test_a_shared_label_implies_the_frequencies_are_within_tolerance(freq):
-    """THE load-bearing direction, because ``structural_label`` keys the term
-    tensor cache: two factors may share a cached column only if they really are
-    the same frequency.
-
-    The converse is deliberately not asserted. Bucketing makes an approximate
-    relation transitive and hashable, at the cost that two values closer than
-    ``tol`` can straddle a bin edge and label differently. That direction is
-    harmless -- it makes dedup conservative. The direction asserted here is the
-    dangerous one: if it failed, two different frequencies would silently share
-    one evaluated tensor, which is exactly the bug this module pins.
-    """
+    """Structural dedup can group nearby frequencies within the declared tolerance.
+    Frequencies closer than the tolerance can also straddle a bucket edge."""
     fam = _family(freq)
     tol = fam.equality_ranges['freq']
     rng = np.random.default_rng(0)

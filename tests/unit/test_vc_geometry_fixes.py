@@ -29,6 +29,7 @@ import epde
 import epde.globals as global_var
 from conftest import using_config
 from epde.globals import EPDEUsageWarning
+from epde.interface.runtime import search_operation
 from epde.operators.common import stability as stab
 from epde.operators.common.sparsity import PhysicsInformedLasso
 
@@ -155,6 +156,92 @@ class TestBasisCacheIsPerTrajectory:
             main_var='u')
         assert {key: sup['per_sample'][key]['B'] for key in (0, 1)} == direct
         assert direct[0] != direct[1]
+
+
+def _basis_search():
+    return epde.EpdeSearch(default_preprocessor_type='FD', boundary_width=2,
+                           instability_metric='vcoef', multisample_discrepancy='mean',
+                           verbose_params={'show_warnings': True})
+
+
+@search_operation
+def _bound_modes(search, **bounds):
+    key = 'same-id'
+    shape = global_var.samples_manager.inner_shapes[key]
+    return stab.resolve_vc_modes_from_input(shape, 'u', sample_key=key, **bounds)
+
+
+@pytest.mark.parametrize('frequency, bound_name, limits', [
+    (4.3, 'k_max', (2, 6)), (4.3, 'k_max', (6, 2)),
+    (0.21, 'k_min', (2, 6)), (0.21, 'k_min', (6, 2)),
+])
+def test_basis_bounds_match_cold_resolution_in_either_order(monkeypatch, frequency,
+                                                          bound_name, limits):
+    t = np.linspace(0, 15, 161)
+    data = epde.TrajectoryData({'t': t}, {'u': np.sin(frequency * t)}, trajectory_id='same-id')
+    expected = []
+    for limit in limits:
+        with _basis_search() as fresh:
+            fresh.create_pool(data)
+            expected.append(_bound_modes(fresh, **{bound_name: limit}))
+    assert expected[0] != expected[1]
+
+    with _basis_search() as search:
+        search.create_pool(data)
+        assert [_bound_modes(search, **{bound_name: limit}) for limit in limits] == expected
+
+        def unexpected_microscale(*args, **kwargs):
+            pytest.fail('Repeated mode bounds recomputed the microscale')
+
+        monkeypatch.setattr(stab, 'taylor_microscale', unexpected_microscale)
+        assert [_bound_modes(search, **{bound_name: limit}) for limit in limits] == expected
+
+
+@pytest.mark.parametrize('first, second', [(0.21, 4.3), (4.3, 0.21)])
+def test_replacing_same_id_and_grid_resolves_the_new_fields(first, second):
+    t = np.linspace(0, 15, 161)
+    original = epde.TrajectoryData({'t': t}, {'u': np.sin(first * t)}, trajectory_id='same-id')
+    replacement = epde.TrajectoryData({'t': t}, {'u': np.sin(second * t)}, trajectory_id='same-id')
+
+    with _basis_search() as fresh:
+        fresh.create_pool(replacement)
+        expected = _bound_modes(fresh)
+    with _basis_search() as reused:
+        reused.create_pool(original)
+        assert _bound_modes(reused) != expected
+        reused.create_pool(replacement)
+        assert _bound_modes(reused) == expected
+
+
+def test_basis_is_reused_while_trajectory_binding_is_unchanged(monkeypatch):
+    t = np.linspace(0, 15, 161)
+    data = epde.TrajectoryData({'t': t}, {'u': np.sin(0.21 * t)}, trajectory_id='same-id')
+    with _basis_search() as search:
+        search.create_pool(data)
+        expected = _bound_modes(search)
+        assert expected is not None
+
+        def unexpected_recompute(*args, **kwargs):
+            pytest.fail('Taylor microscale was recomputed under the same trajectory binding')
+
+        monkeypatch.setattr(stab, 'taylor_microscale', unexpected_recompute)
+        assert _bound_modes(search) == expected
+
+
+def test_reset_clears_fallback_markers_for_the_replaced_binding():
+    t = np.linspace(0, 15, 161)
+
+    @search_operation
+    def fallback_basis(search):
+        shape = global_var.samples_manager.inner_shapes['same-id']
+        return stab.VaryingCoefSetup._resolve_modes(None, shape, 'u', None, sample_key='same-id')
+
+    with _basis_search() as search:
+        for level in (0., 1.):
+            data = epde.TrajectoryData({'t': t}, {'u': np.full_like(t, level)}, trajectory_id='same-id')
+            search.create_pool(data)
+            with pytest.warns(EPDEUsageWarning, match='could not resolve the varying-coefficient basis'):
+                assert fallback_basis(search) == (3,)
 
 
 class TestShortAxisIsClamped:

@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """Block-based instability estimators for the ``Instability`` objective.
 
-The seven basis-free estimators (``_BASIS_FREE_METRICS`` below), selectable
+The basis-free estimators (``_BASIS_FREE_METRICS`` below), selectable
 via ``active_config().objectives.instability_metric`` beside the Gram-backed
 ``vcoef`` and ``cv``:
 
@@ -31,6 +31,8 @@ via ``active_config().objectives.instability_metric`` beside the Gram-backed
   the coefficient's own magnitude. A term is unstable only when its
   coefficients drift across blocks by more than the block fits' standard
   errors explain. ``het`` is bounded in [0, 1]; ``het_raw`` is not.
+  The ``het_corrected`` and ``het_raw_corrected`` variants use the same
+  comparison after column equilibration and relative weight normalization.
 * ``chi2_scores`` -- per-term coefficient constancy from the CUMULATIVE
   SCORE PATH (Nyblom-Hansen). Theta is fitted once on all the data and
   never re-estimated; the running score ``S_j = cumsum(w_i X_ij r_i)``
@@ -43,10 +45,9 @@ via ``active_config().objectives.instability_metric`` beside the Gram-backed
   ``chi2_centered_scores`` is the same statistic on weighted-centered
   columns and target.
 
-The block estimators run entirely in Gram space on per-block Gram/Gy stacks
-(the ``PhysicsInformedLasso`` convention: intercept column folded block-wise,
-weighted by ``sample_weights``), so the data-sized work is one pass and
-every refit is a small (p+1) solve. Aggregation is robust
+The legacy block estimators use per-block Gram/Gy stacks with the folded
+intercept and weights. The corrected heterogeneity estimators solve the
+weighted designs directly with QR. Aggregation is robust
 (median / MAD) or chi-square-calibrated (``het``). Per-term scores are
 dimensionless and invariant to rescaling the target. ``survival``, ``tile``,
 ``dyad``, ``chi2`` and ``chi2_centered`` are also invariant to per-column and
@@ -71,6 +72,7 @@ import functools
 import numpy as np
 
 from epde import _loop_stats
+from epde.structure.evaluation_rows import accepts_context
 
 # Estimator defaults -- fixed algorithm policy, not per-run tuning knobs
 # (no in-tree caller overrides them; ``Instability.compute`` calls both
@@ -160,7 +162,7 @@ def row_floor(metric: str, grid_shape, w_ref: int):
     three blocks' rows, where two levels make at most two blocks: at width 6
     ``(1, 100)`` passes, ``(2, 100)`` is refused and ``(3, 100)`` passes.
 
-    Two-level grids under ``het`` / ``het_raw`` are the one case the level
+    Two-level grids under heterogeneity metrics are the one case the level
     count refuses that the row-total count passed: it measured only the two
     slabs :func:`_slab_edges` clamps two levels to. ``het`` raised on them
     anyway (fewer than three usable blocks), so the row budget now refuses
@@ -175,7 +177,7 @@ def row_floor(metric: str, grid_shape, w_ref: int):
         if not any(n >= 3 for n in shape):
             return f'{metric} needs 3 levels along some axis, the grid is {shape}'
         return None
-    if metric in ('het', 'het_raw'):
+    if metric in ('het', 'het_raw', 'het_corrected', 'het_raw_corrected'):
         capacity = _level_slab_capacity(rows, shape, block)
         if capacity < 3:
             n_0, stride = _axis0_layout(rows, shape)
@@ -498,7 +500,6 @@ _DYAD_SUBSET_CHUNK_DOUBLES = 4_000_000
 #: The 1-D outer-product Grams kept for the paired version (``_level_gram_blocks``):
 #: the latest few, from this many rows up (below, the comparisons would cost
 #: about what they save).
-_PAIRED_GRAMS = []
 _PAIRED_GRAMS_KEPT = 2
 _PAIRED_MIN_ROWS = 10_000
 
@@ -509,7 +510,7 @@ def _same_bits(a, b) -> bool:
     return a.shape == b.shape and np.array_equal(a, b) and np.array_equal(np.signbit(a), np.signbit(b))
 
 
-def _level_gram_blocks(X, y, sample_weights, grid_shape, edges, append_constant: bool = True):
+def _level_gram_blocks(X, y, sample_weights, grid_shape, edges, append_constant: bool = True, *, context=None):
     """:func:`_edge_gram_blocks` for slab edges that are whole axis-0 levels,
     in one batched multiply: the per-level augmented Grams (one per step of
     the first grid axis, all the same size) summed over each slab with
@@ -522,7 +523,7 @@ def _level_gram_blocks(X, y, sample_weights, grid_shape, edges, append_constant:
     ``append_constant=False`` leaves the folded constant out: the Grams are
     ``p`` wide, each entry the same bytes as in the augmented Gram (the same
     products, summed in the same order). On the 1-D outer path from
-    ``_PAIRED_MIN_ROWS`` rows, a design without a ones column (plain mode's S)
+    ``_PAIRED_MIN_ROWS`` rows with a context, a design without a ones column (plain mode's S)
     is still built with the folded constant and kept, and a design equal to
     it bit for bit, ones column and all (its S+{1}), with the same target,
     weights and slabs, is served that Gram instead of building its own.
@@ -544,9 +545,9 @@ def _level_gram_blocks(X, y, sample_weights, grid_shape, edges, append_constant:
         X = np.asarray(X, dtype=float)
         y = np.asarray(y, dtype=float).reshape(-1)
         pos = np.asarray(edges[:-1])
-        share = not append_constant and n_samples >= _PAIRED_MIN_ROWS and p > 0
+        share = context is not None and not append_constant and n_samples >= _PAIRED_MIN_ROWS and p > 0
         if share and np.all(X[:, -1] == 1.0):
-            for A, y_kept, sw_kept, pos_kept, G, Gy in _PAIRED_GRAMS:
+            for A, y_kept, sw_kept, pos_kept, G, Gy in context.paired_grams:
                 if (A.shape == X.shape and np.array_equal(pos_kept, pos) and _same_bits(y_kept, y)
                         and _same_bits(sw_kept, sw) and _same_bits(A, X)):
                     return G, Gy
@@ -558,8 +559,8 @@ def _level_gram_blocks(X, y, sample_weights, grid_shape, edges, append_constant:
         if share:
             G.setflags(write=False)
             Gy.setflags(write=False)
-            _PAIRED_GRAMS.insert(0, (A, y.copy(), sw.copy(), pos.copy(), G, Gy))
-            del _PAIRED_GRAMS[_PAIRED_GRAMS_KEPT:]
+            context.paired_grams.insert(0, (A, y.copy(), sw.copy(), pos.copy(), G, Gy))
+            del context.paired_grams[_PAIRED_GRAMS_KEPT:]
             return G[:, :p, :p], Gy[:, :p]
         return G, Gy
     sw = (np.asarray(sample_weights, dtype=float).reshape(-1)
@@ -920,7 +921,7 @@ def _median_axis0(a):
 
 
 def dyad_t_scores(features, target, sample_weights, grid_shape,
-                  fit_intercept: bool = True):
+                  fit_intercept: bool = True, *, context=None):
     """Per-term instability: ``tile``'s statistic averaged over EVERY dyadic
     partition of storage axis 0.
 
@@ -956,7 +957,7 @@ def dyad_t_scores(features, target, sample_weights, grid_shape,
     fine = parts[-1]
     # As wide as the fit: the folded constant only with ``fit_intercept``.
     G_fine, Gy_fine = _level_gram_blocks(X, target, sample_weights, grid_shape, fine,
-                                         append_constant=fit_intercept)
+                                         append_constant=fit_intercept, context=context)
 
     G_all, Gy_all = [], []
     for edges in parts:
@@ -1002,7 +1003,7 @@ def _median_axis1(a):
     return (s[:, m - 1] + s[:, m]) / 2.0
 
 
-def dyad_t_subset_scores(features, target, sample_weights, grid_shape, subsets, per_term=False):
+def dyad_t_subset_scores(features, target, sample_weights, grid_shape, subsets, per_term=False, *, context=None):
     """``sum(dyad_t_scores(features[:, S], target, sample_weights, grid_shape,
     fit_intercept=False))`` for MANY column subsets ``S`` at once: the slabs
     of storage axis 0, one axis of :func:`dyad_subset_scores`.
@@ -1037,7 +1038,8 @@ def dyad_t_subset_scores(features, target, sample_weights, grid_shape, subsets, 
         # through the search-wide reference width.
         min_rows = dyad_t_min_rows(size)
         if min_rows not in blocks:
-            parts, G_all, Gy_all = dyad_t_blocks(X, y, sample_weights, grid_shape, n_samples, min_rows)
+            parts, G_all, Gy_all = dyad_t_blocks(X, y, sample_weights, grid_shape, n_samples, min_rows,
+                                                 context=context)
             design = None
             if _DYAD_SOLVE in _DESIGN_SOLVES:
                 design = (_SlabFactors(lambda: np.hstack([X, y[:, None]]), sample_weights, parts), X.shape[1])
@@ -1060,14 +1062,14 @@ def dyad_t_min_rows(size: int) -> int:
     return _block_rows(_reference_width(size))
 
 
-def dyad_t_blocks(X, y, sample_weights, grid_shape, n_samples, min_rows):
+def dyad_t_blocks(X, y, sample_weights, grid_shape, n_samples, min_rows, *, context=None):
     """The slab Grams of every dyadic partition of ``X`` (``(n_slabs, p + 1,
     p + 1)``, the appended constant last) and their cross moments with ``y``,
     with the partitions: what :func:`dyad_t_scores_from_blocks` slices per
     subset. A subset of ``X``'s columns is scored from these sub-blocks."""
     parts = _dyadic_slab_edges(n_samples, grid_shape, min_rows)
     fine = parts[-1]
-    G_fine, Gy_fine = _level_gram_blocks(X, y, sample_weights, grid_shape, fine)
+    G_fine, Gy_fine = _level_gram_blocks(X, y, sample_weights, grid_shape, fine, context=context)
     G_all, Gy_all = [], []
     for edges in parts:
         pos = np.searchsorted(fine, edges[:-1])
@@ -1123,6 +1125,20 @@ def dyad_t_scores_from_blocks(parts, G_all, Gy_all, subsets, design=None, per_te
             terms = np.nan_to_num(total / len(parts))
         out[lo:lo + len(cols)] = terms if per_term else np.sum(np.nan_to_num(terms), axis=1)
     return out
+
+
+def _het_block_count(n_samples, p, grid_shape, n_blocks):
+    width = _reference_width(p)
+    capacity = _level_slab_capacity(n_samples, grid_shape, _block_rows(width))
+    if capacity < 3:
+        n_0, stride = _axis0_layout(n_samples, grid_shape)
+        raise ValueError(
+            f'heterogeneity_scores needs >= 3 blocks of >= {_block_rows(0)}*(w+1) samples, '
+            'cut at whole levels of storage axis 0, to calibrate; got '
+            f'n_samples={n_samples} ({n_0} levels of {stride}) with p={p} and '
+            f'reference width w={width} (equation_terms_max_number, or '
+            "system_rps_params['selected_terms_max_number'] when that is smaller)")
+    return max(3, min(int(n_blocks), capacity))
 
 
 def _het_components(features, target, sample_weights, grid_shape,
@@ -1184,17 +1200,7 @@ def _het_components(features, target, sample_weights, grid_shape,
     k = p + 1 if fit_intercept else p
     # Blocks are cut at whole levels of axis 0, so their count is too
     # (:func:`_level_slab_capacity`): every block keeps SLAB_ROWS_PER_COLUMN*(w+1) samples.
-    max_blocks = _level_slab_capacity(n_samples, grid_shape,
-                                      _block_rows(_reference_width(p)))
-    if max_blocks < 3:
-        n_0, stride = _axis0_layout(n_samples, grid_shape)
-        raise ValueError(
-            f'heterogeneity_scores needs >= 3 blocks of >= {_block_rows(0)}*(w+1) samples, '
-            'cut at whole levels of storage axis 0, to calibrate; got '
-            f'n_samples={n_samples} ({n_0} levels of {stride}) with p={p} and '
-            f'reference width w={_reference_width(p)} (equation_terms_max_number, or '
-            "system_rps_params['selected_terms_max_number'] when that is smaller)")
-    n_blocks = max(3, min(int(n_blocks), max_blocks))
+    n_blocks = _het_block_count(n_samples, p, grid_shape, n_blocks)
 
     G_blocks, Gy_blocks, yy_blocks = block_gram_partition(
         features, target, sample_weights, grid_shape, n_blocks,
@@ -1228,6 +1234,11 @@ def _het_components(features, target, sample_weights, grid_shape,
         s2_b[~(s2_b > 0.0)] = np.inf      # non-positive/NaN -> no evidence
         s2[b] = s2_b
 
+    return _het_excess_variance(theta, s2)
+
+
+def _het_excess_variance(theta, s2):
+    p = theta.shape[1]
     usable = np.isfinite(s2)
     n_use = usable.sum(axis=0)
     if np.any(n_use < 3):
@@ -1272,7 +1283,7 @@ def _het_unresolved(theta_bar, S1):
     ``1/a``, ``S1`` picks up ``a**2``). Below one standard error the level
     is indistinguishable from zero, the ratio's denominator is noise, and no
     claim of homogeneity can be made: the estimator returns its supremum
-    instead. Only ``het`` / ``het_raw`` carry such an unresolved-LEVEL guard;
+    instead. The heterogeneity metrics carry this unresolved-LEVEL guard;
     the rest of the family guards exact zeros at most (``vcoef``'s
     ``C == 0`` maps to the cap; ``chi2``'s collapsing ``D_j`` lifts a ~0 but
     nonzero level, while an exactly dead column is 0/0 -> 0.0, as it is for
@@ -1304,6 +1315,10 @@ def heterogeneity_scores(features, target, sample_weights, grid_shape,
     """
     tau2, theta_bar, S1 = _het_components(features, target, sample_weights,
                                           grid_shape, fit_intercept, n_blocks)
+    return _het_bounded(tau2, theta_bar, S1)
+
+
+def _het_bounded(tau2, theta_bar, S1):
     denom = tau2 + theta_bar ** 2
     score = np.where(denom > 0.0, tau2 / denom, 0.0)
     return np.where(_het_unresolved(theta_bar, S1), 1.0, score)
@@ -1333,10 +1348,86 @@ def heterogeneity_raw_scores(features, target, sample_weights, grid_shape,
     """
     tau2, theta_bar, S1 = _het_components(features, target, sample_weights,
                                           grid_shape, fit_intercept, n_blocks)
+    return _het_raw(tau2, theta_bar, S1)
+
+
+def _het_raw(tau2, theta_bar, S1):
     with np.errstate(divide='ignore', invalid='ignore'):
         score = tau2 / (theta_bar ** 2)
     score = np.where(_het_unresolved(theta_bar, S1), np.inf, score)
     return np.nan_to_num(score)
+
+
+def _het_corrected_components(features, target, sample_weights, grid_shape,
+                              fit_intercept, n_blocks):
+    X = np.asarray(features, dtype=float)
+    if X.ndim == 1:
+        X = X[:, None]
+    n_samples, p = X.shape
+    y = np.asarray(target, dtype=float).reshape(-1)
+    weights = (np.ones(n_samples) if sample_weights is None else
+               np.asarray(sample_weights, dtype=float).reshape(-1))
+    if not np.isfinite(weights).all() or np.any(weights < 0.0):
+        raise ValueError('Corrected heterogeneity requires finite nonnegative sample weights')
+    n_blocks = _het_block_count(n_samples, p, grid_shape, n_blocks)
+    edges = _slab_edges(n_samples, grid_shape, n_blocks)
+    if fit_intercept:
+        X = np.column_stack((X, np.ones(n_samples)))
+    width = X.shape[1]
+    eye = np.eye(width)
+    tiny = np.finfo(float).eps
+    theta = np.zeros((len(edges) - 1, p))
+    s2 = np.full_like(theta, np.inf)
+    for block, (lo, hi) in enumerate(zip(edges[:-1], edges[1:])):
+        w = weights[lo:hi]
+        positive_rows = int(np.count_nonzero(w > 0.0))
+        if positive_rows == 0:
+            continue
+        # The number of weighted rows determines degrees of freedom. A
+        # common weight multiplier must not alter that count or the fit.
+        w = w / w.max()
+        root_weights = np.sqrt(w * (positive_rows / w.sum()))
+        Xw = X[lo:hi] * root_weights[:, None]
+        yw = y[lo:hi] * root_weights
+        norms = np.linalg.norm(Xw, axis=0)
+        norms = np.where(norms > 0.0, norms, 1.0)
+        unit = Xw / norms
+        # Solve the unit-column ridge fit from the design. Its residual is
+        # evaluated on the observations so an almost exact fit does not lose
+        # all its residual precision to cancellation in the Gram expansion.
+        rows = hi - lo
+        design = np.zeros((rows + width, width + 1))
+        design[:rows, :-1] = unit
+        design[:rows, -1] = yw
+        design[rows:, :-1] = 1e-6 * eye
+        triangular = np.linalg.qr(design, mode='r')
+        R = triangular[:width, :width]
+        beta = np.linalg.solve(R, triangular[:width, -1])
+        residual = yw - unit @ beta
+        inverse = np.linalg.solve(R, eye)
+        rss = float(np.sum(residual ** 2))
+        energy = float(np.sum(yw ** 2))
+        variance = max(rss, tiny * energy) / max(positive_rows - width, 1)
+        theta[block] = (beta / norms)[:p]
+        block_s2 = variance * np.sum(inverse ** 2, axis=1) / norms ** 2
+        s2[block] = np.where(block_s2 > 0.0, block_s2, np.inf)[:p]
+    return _het_excess_variance(theta, s2)
+
+
+def heterogeneity_corrected_scores(features, target, sample_weights, grid_shape,
+                                   fit_intercept: bool = True,
+                                   n_blocks: int = _DEFAULT_N_BLOCKS_HET):
+    """Bounded heterogeneity with column-equilibrated ridge and relative weights."""
+    return _het_bounded(*_het_corrected_components(features, target, sample_weights,
+                                                    grid_shape, fit_intercept, n_blocks))
+
+
+def heterogeneity_raw_corrected_scores(features, target, sample_weights, grid_shape,
+                                       fit_intercept: bool = True,
+                                       n_blocks: int = _DEFAULT_N_BLOCKS_HET):
+    """Unbounded corrected excess variance relative to squared coefficient level."""
+    return _het_raw(*_het_corrected_components(features, target, sample_weights,
+                                               grid_shape, fit_intercept, n_blocks))
 
 
 def chi2_scores(features, target, sample_weights, grid_shape = None,
@@ -1642,7 +1733,8 @@ def _combine_axes(scores):
     return np.where(capped, cap, np.sum(np.where(capped, 0.0, scores) / scores.shape[0], axis=0))
 
 
-def dyad_scores(features, target, sample_weights, grid_shape, fit_intercept: bool = True):
+@accepts_context
+def dyad_scores(features, target, sample_weights, grid_shape, fit_intercept: bool = True, *, context=None):
     """Per-term instability: :func:`dyad_t_scores` (the dyadic slabs of storage
     axis 0) along EVERY grid axis in turn (the rows reordered so the axis is
     storage axis 0, :func:`_axis_layouts`), averaged over the axes; a capped
@@ -1662,20 +1754,21 @@ def dyad_scores(features, target, sample_weights, grid_shape, fit_intercept: boo
         X = X[:, None]
     layouts = _axis_layouts(X.shape[0], grid_shape)
     if len(layouts) == 1:
-        return dyad_t_scores(X, target, sample_weights, grid_shape, fit_intercept=fit_intercept)
+        return dyad_t_scores(X, target, sample_weights, grid_shape, fit_intercept=fit_intercept, context=context)
     y = np.asarray(target, dtype=float).reshape(-1)
     w = np.asarray(sample_weights, dtype=float).reshape(-1)
     scores = []
     for _axis, order, shape in layouts:
         if order is None:
-            scores.append(np.asarray(dyad_t_scores(X, y, w, shape, fit_intercept=fit_intercept), dtype=float))
+            scores.append(np.asarray(dyad_t_scores(X, y, w, shape, fit_intercept=fit_intercept,
+                                                   context=context), dtype=float))
         else:
             scores.append(np.asarray(dyad_t_scores(X[order], y[order], w[order], shape,
-                                                   fit_intercept=fit_intercept), dtype=float))
+                                                   fit_intercept=fit_intercept, context=context), dtype=float))
     return _combine_axes(np.stack(scores))
 
 
-def dyad_subset_scores(features, target, sample_weights, grid_shape, subsets):
+def dyad_subset_scores(features, target, sample_weights, grid_shape, subsets, *, context=None):
     """``sum(dyad_scores(features[:, S], target, sample_weights, grid_shape,
     fit_intercept=False))`` for MANY column subsets ``S`` at once -- the
     per-subset instability ``subset_selection.instability_table`` tabulates,
@@ -1691,10 +1784,10 @@ def dyad_subset_scores(features, target, sample_weights, grid_shape, subsets):
     w = None if sample_weights is None else np.asarray(sample_weights, dtype=float).reshape(-1)
     layouts = _axis_layouts(X.shape[0], grid_shape)
     if len(layouts) == 1:
-        return dyad_t_subset_scores(X, y, w, grid_shape, subsets)
+        return dyad_t_subset_scores(X, y, w, grid_shape, subsets, context=context)
     per_axis = [dyad_t_subset_scores(X if order is None else X[order], y if order is None else y[order],
                                      w if order is None or w is None else w[order], shape, subsets,
-                                     per_term=True)
+                                     per_term=True, context=context)
                 for _axis, order, shape in layouts]
     out = np.full(len(subsets), np.inf)
     by_size = {}
@@ -1721,5 +1814,7 @@ def dyad_subset_scores(features, target, sample_weights, grid_shape, subsets):
 _BASIS_FREE_METRICS = {
     'survival': survival_scores, 'tile': tile_scores, 'dyad': dyad_scores,
     'het': heterogeneity_scores, 'het_raw': heterogeneity_raw_scores,
+    'het_corrected': heterogeneity_corrected_scores,
+    'het_raw_corrected': heterogeneity_raw_corrected_scores,
     'chi2': chi2_scores, 'chi2_centered': chi2_centered_scores,
 }

@@ -14,6 +14,8 @@ Three properties are pinned here:
   association happens on the scale PBI selects on.
 """
 from types import SimpleNamespace
+from copy import deepcopy
+import pickle
 
 import numpy as np
 import pytest
@@ -23,6 +25,49 @@ from epde.optimizers.moeadd.solution_template import get_domain_idx
 from epde.optimizers.moeadd.supplementary import (acute_angle,
                                                   fast_non_dominated_sorting,
                                                   ndl_update)
+from epde.structure.main_structures import SoEq
+
+
+def _one_level(systems):
+    return [list(systems)]
+
+
+def _two_objectives(system):
+    return [1.0, 0.0]
+
+
+def _assign_in_order(weights, solutions, normalizer):
+    for index, solution in enumerate(solutions):
+        solution.set_domain(index)
+
+
+def test_sector_belongs_to_a_population_membership():
+    first = SoEq.__new__(SoEq)
+    first.vals, first.obj_funs = ['u'], [_two_objectives]
+    twin = deepcopy(first)
+    assert first == twin and first is not twin
+    weights = np.eye(2)
+
+    def place(members):
+        levels = ParetoLevels(members, weights, sorting_method=_one_level, weights_assigner=_assign_in_order)
+        levels.associate_weights()
+        levels.initial_placing()
+        return levels
+
+    left, right = place([first, twin]), place([twin, first])
+    assert [left.sectors.assigned(s) for s in (first, twin)] == [0, 1]
+    assert [right.sectors.assigned(s) for s in (first, twin)] == [1, 0]
+    assert not hasattr(first, 'get_domain') and not hasattr(first, 'precomputed_domain')
+    for restored in (deepcopy(left), pickle.loads(pickle.dumps(left))):
+        assert [restored.sectors.assigned(s) for s in restored.population] == [1, 0]
+        assert restored.sectors.assigned(first) is None
+        assert restored.levels[0][0] is restored.population[0]
+    child = deepcopy(twin)
+    assert left.sectors.assigned(child) is None
+    assert left.sectors.get_domain(child, weights) == 0
+    left.delete_point(twin)
+    assert left.sectors.assigned(twin) is None
+    assert left.sectors.assigned(first) == 0 and right.sectors.assigned(twin) == 0
 
 
 class _Gene:

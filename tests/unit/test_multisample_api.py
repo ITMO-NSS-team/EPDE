@@ -188,10 +188,14 @@ def _joint_adapter(records=None, *, retain_cache=False, **options):
         verbose_params={'show_iter_idx': False}, **options)
 
 
-@pytest.mark.parametrize('count', [1,2])
+@pytest.mark.parametrize('count', [1, 2, 3])
 def test_per_record_search_reports_physical_fit_and_all_labeled_objectives(count):
     from epde.interface.results import DiscoveryResult
     records, derivatives = _decay_records(0.4)
+    if count == 3:
+        third, third_derivatives = _decay_records(0.4, offset=1.5)
+        records.append(third[0])
+        derivatives.append(third_derivatives[0])
     observed = []
     for order in (list(range(count)), list(reversed(range(count)))):
         with _joint_adapter([records[i] for i in order], retain_cache=True,
@@ -204,12 +208,13 @@ def test_per_record_search_reports_physical_fit_and_all_labeled_objectives(count
             assert front
             for member in front:
                 eq = member.vals['u']
-                np.testing.assert_allclose(member.obj_fun, [*eq._record_wape,eq.coefficients_stability])
+                np.testing.assert_equal(member.obj_fun[::2], eq._record_wape)
+                np.testing.assert_equal(member.obj_fun[1::2], eq._record_instability)
                 assert len(eq._record_wape) == count
                 assert np.mean(eq._record_wape) == pytest.approx(eq.fitness_value)
             result = DiscoveryResult.from_search(obj)
-            assert all([label['metric'] for label in s['objective_labels']] == ['wape']*count+['instability']
-                       for s in result.front)
+            labels = [dict(metric=m, trajectory=r, variable='u') for r in range(count) for m in ('wape', 'instability')]
+            assert all(s['objective_labels'] == labels for s in result.front)
             assert len(result.front) == len(front)
             assert DiscoveryResult.from_dict(result.as_dict()).front == result.front
             observed.append(min(max(eq.vals['u']._record_wape) for eq in front))
@@ -230,7 +235,7 @@ def test_per_record_objectives_reject_incompatible_search_modes(incompatible):
 
 def test_per_record_archive_keeps_tradeoffs_and_distinct_fits_at_equal_values():
     from types import SimpleNamespace
-    from epde.eq_mo_objectives import RecordFitness
+    from epde.eq_mo_objectives import RecordObjectives
     from epde.optimizers.nsga.optimizer import NSGAOptimizer
     from epde.optimizers.moeadd.supplementary import check_dominance, cycle_safe_nds
 
@@ -245,18 +250,36 @@ def test_per_record_archive_keeps_tradeoffs_and_distinct_fits_at_equal_values():
         eq = SimpleNamespace(target=target,target_idx=0,structure=[target],main_var_to_explain='u',
                              weights_final=np.array([intercept]))
         return SimpleNamespace(vals=Equations(u=eq),obj_fun=np.array(values),
-                               obj_funs=[RecordFitness((0,1))],equations_labels=('same terms',))
-    candidates = [candidate([.1,.8,.2],1.),candidate([.7,.2,.2],2.),
-                  candidate([.1,.8,.2],3.),candidate([.9,.9,.2],4.)]
+                               obj_funs=[RecordObjectives((0,1))],equations_labels=('same terms',))
+    cap = np.finfo(float).max
+    candidates = [candidate([.1,.1,.2,cap],1.), candidate([.1,.3,.2,.5],2.),
+                  candidate([.1,.1,.2,cap],3.), candidate([.1,.9,.2,cap],4.)]
     optimizer = object.__new__(NSGAOptimizer)
     optimizer._archive = []
     optimizer._record_archive_values = None
+    declined = candidate([1.e7] * 4, 5.)
+    declined.vals['u'].fitness_value = 1.e7
+    assert not optimizer._archive_insert(declined)
     for c in reversed(candidates):
         optimizer._archive_insert(c)
     optimizer._archive_insert(candidates[0])
     assert {s.vals['u'].weights_final[0] for s in optimizer.reported_front()} == {1.,2.,3.}
     assert check_dominance(candidates[0],candidates[3])
     assert {id(s) for s in cycle_safe_nds(candidates)[0]} == set(map(id,candidates[:3]))
+
+
+def test_plain_keeps_a_fit_supported_only_by_one_recordings_instability():
+    from types import SimpleNamespace
+    from epde.operators.common.plain_fit import _pareto_versions
+
+    def fitted(local):
+        return SimpleNamespace(_record_wape=(.3, .4), _record_instability=local,
+                               coefficients_stability=np.mean(local))
+
+    first, second = fitted((.1, .9)), fitted((.4, .4))
+    with _joint_adapter(multisample_discrepancy='per_record'):
+        assert _pareto_versions([first, second], None) == [first, second]
+        assert _pareto_versions([first, fitted((.2, .9))], None) == [first]
 
 
 def test_per_record_wape_uses_shared_weights_on_each_recording():
@@ -274,7 +297,7 @@ def test_per_record_wape_uses_shared_weights_on_each_recording():
                 target = targets[key].ravel()
                 residual = target - features[key] @ eq.weights_final[:-1] - eq.weights_final[-1]
                 expected.append(np.abs(residual).sum() / np.abs(target).sum())
-            np.testing.assert_allclose(member.obj_fun[:2], expected)
+            np.testing.assert_allclose(member.obj_fun[::2], expected)
             distinct_errors |= not np.isclose(*expected)
         assert distinct_errors
 
@@ -301,10 +324,10 @@ def test_per_record_front_matches_all_fitted_siblings_before_population_selectio
     def observe(system, siblings):
         for candidate in (system, *siblings):
             vec = candidate.obj_fun
-            if np.isfinite(vec).all() and (vec < LOSS_NAN_VAL).all():
-                equation = candidate.vals['u']
+            equation = candidate.vals['u']
+            if np.isfinite(vec).all() and equation.fitness_value < LOSS_NAN_VAL:
                 assert len(equation._record_instability) == len(samples)
-                assert np.mean(equation._record_instability) == pytest.approx(vec[-1])
+                np.testing.assert_equal(equation._record_instability, vec[1::2])
                 evaluated.add((_fitted_identity(candidate), tuple(vec)))
         return hand_over(system, siblings)
     monkeypatch.setattr(plain_fit, '_hand_over', observe)
@@ -335,16 +358,29 @@ def test_per_record_dyad_preserves_sorted_values_and_refills_a_scalar_memo():
     ctx = FitContext(weights, shapes, 0.5)
     eq = SimpleNamespace(weights_internal=np.array([1., 0.]), evaluate=lambda: (targets, features))
     estimator = Instability()
-    with _joint_adapter(multisample_discrepancy='per_record'):
+    mode = dict(engine='nsga2', discrepancy_metric='wape', instability_metric='dyad')
+    with using_config(multisample_discrepancy='per_record', **mode):
         expected = tuple(float(dyad_scores(features[k], targets[k], weights[k], shapes[k],
                                           fit_intercept=False).sum()) for k in sorted(targets))
         assert expected[1] > expected[0] + 0.01
         assert estimator.compute(eq, ctx) == np.mean(expected)
         assert eq._record_instability == expected
 
-        with using_config(multisample_discrepancy='mean'):
+        with using_config(multisample_discrepancy='mean', **mode):
             assert estimator.compute(eq, ctx) == np.mean(expected)
             assert eq._record_instability is None
+        assert estimator.compute(eq, ctx) == np.mean(expected)
+        assert eq._record_instability == expected
+
+        # A mean-scope fit can refresh the scalar memo with a different intercept.
+        # Returning to per-record mode must also refresh every recording's score.
+        with using_config(multisample_discrepancy='mean', **mode):
+            eq.weights_internal[-1] = 1.
+            aggregate = estimator.compute(eq, ctx)
+        fresh = SimpleNamespace(weights_internal=eq.weights_internal.copy(), evaluate=eq.evaluate)
+        assert estimator.compute(fresh, ctx) == aggregate
+        assert fresh._record_instability != expected
+        expected = fresh._record_instability
         assert estimator.compute(eq, ctx) == np.mean(expected)
         assert eq._record_instability == expected
 

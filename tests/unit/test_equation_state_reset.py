@@ -12,8 +12,9 @@ The contract around them:
   ``test_solver_discrepancy_scale.py``;
 * **``weights_internal_evald`` goes up only inside right-part selection.** The
   two sparsity operators are reachable only as ``EqRightPartSelector``
-  suboperators, and ``subset_selection.store_fit`` -- the assignment and
-  plain modes' writer -- only from ``right_part_selection``;
+  suboperators. The assignment and plain modes write fitted state through
+  ``subset_selection.store_fit`` from ``system_target_selection`` and
+  ``plain_fit``, respectively;
 * **``weights_final_evald`` has exactly ONE author**, the coefficient
   calculation -- whether it refits (legacy LASSO, whose support decision came
   from a min-max-rescaled fit) or promotes ``weights_internal`` (VWSR and the

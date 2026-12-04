@@ -326,7 +326,7 @@ class SpectralAdapter(object):
                           *args, **kwargs):
         if isinstance(system, SoEq):
             system_interface = SystemSolverInterface(system_to_adapt=system)
-            system_solver_forms = system_interface.form(grids = grids, mode = mode)
+            system_solver_forms = system_interface.form(domain_key=domain_key, grids=grids, mode=mode)
         elif isinstance(system, list):
             system_solver_forms = system
         else:
@@ -336,7 +336,7 @@ class SpectralAdapter(object):
             op_gen = PregenBOperator(system=system,
                                      system_of_equation_solver_form=[sf_labeled[1] for sf_labeled
                                                                      in system_solver_forms])
-            op_gen.generate_default_bc(vals = data, grids = grids)
+            op_gen.generate_default_bc(vals=data, domain_key=domain_key, grids=grids)
             boundary_conditions = op_gen.conditions
 
         for condition in boundary_conditions:
