@@ -40,8 +40,7 @@ class RecordFitness:
         return tuple(value for recording in zip(*rows) for value in recording)
 
     def labels(self, variables):
-        return ([dict(metric='wape', trajectory=r, variable=v) for r in self.record_keys for v in variables]
-                + [dict(metric='instability', variable=v) for v in variables])
+        return [dict(metric='wape', trajectory=r, variable=v) for r in self.record_keys for v in variables]
 
 
 class RecordObjectives:
@@ -242,6 +241,30 @@ def _mirror_ideal_values():
 
 
 _mirror_ideal_values()
+
+
+def objective_labels(readers, variables, discrepancy):
+    """Describe the registered coordinates in evaluation order. Unknown readers have no schema."""
+    metrics = {equation_fitness: discrepancy, equation_terms_stability: 'instability',
+               equation_complexity: 'complexity', equation_complexity_by_factors: 'complexity',
+               equation_complexity_by_terms: 'complexity', equation_aic: 'aic'}
+    labels = []
+    for reader in readers or ():
+        if callable(getattr(reader, 'labels', None)):
+            labels.extend(reader.labels(variables))
+            continue
+        keys = variables
+        if isinstance(reader, partial):
+            if reader.args or set(reader.keywords) != {'equation_key'}:
+                return None
+            key = reader.keywords['equation_key']
+            keys = variables if key is None else (key,)
+            reader = reader.func
+        metric = next((name for fn, name in metrics.items() if reader is fn), None)
+        if metric is None:
+            return None
+        labels.extend(dict(metric=metric, variable=key) for key in keys)
+    return labels or None
 
 
 def objective_ideal_values(obj_funs):

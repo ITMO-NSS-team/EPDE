@@ -1821,7 +1821,18 @@ class SoEq(CrossoverParticipant):
 
         '''
         assert callable(obj_funs) or all([callable(fun) for fun in obj_funs])
+        from epde.interface.search_config import active_config
+        config = active_config()
+        self._discrepancy_label = ('solver_fitness' if config.solver.use_solver
+                                   else config.objectives.discrepancy_metric)
         self.obj_funs = obj_funs
+
+    @property
+    def objective_labels(self):
+        """One label per objective coordinate, when every reader describes its output."""
+        from epde.eq_mo_objectives import objective_labels
+        return objective_labels(self.obj_funs, self.vals.equation_keys,
+                                getattr(self, '_discrepancy_label', 'discrepancy'))
 
     def complexity_values(self):
         """Read the explicit complexity objective in the legacy fitness/complexity layout."""

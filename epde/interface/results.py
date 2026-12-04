@@ -59,9 +59,11 @@ def _equation(eq):
 def _system(system):
     result = dict(equations=[_equation(eq) for eq in system.vals],
                   objectives=np.atleast_1d(system.obj_fun).astype(float).tolist())
-    for reader in getattr(system, 'obj_funs', ()) or ():
-        if getattr(reader, 'full_vector_dominance', False):
-            result['objective_labels'] = _json_value(reader.labels(system.vals.equation_keys))
+    labels = getattr(system, 'objective_labels', None)
+    if labels is not None:
+        if len(labels) != len(result['objectives']):
+            raise ValueError('Objective label count differs from the number of objective values.')
+        result['objective_labels'] = _json_value(labels)
     return result
 
 
@@ -76,6 +78,11 @@ def _front_positions(systems):
 @dataclass
 class DiscoveryResult:
     """Detached equations and measurements from one search.
+
+    For built-in objective layouts, each fitted record has an objective_labels
+    list aligned with its objectives. Each label names the metric and variable,
+    and per-record labels also identify the trajectory. Older result files and
+    custom readers without a label schema can omit objective_labels.
 
     With native history capture, ``candidate_history['systems']`` contains the
     portable fitted states, including dominated systems. An ID indexes the
@@ -111,8 +118,16 @@ class DiscoveryResult:
             levels = [[_system(system) for system in level] for level in population]
             systems = (search.optimizer.reported_front() if hasattr(search.optimizer, 'reported_front')
                        else [s for level in population for s in level])
+            systems = list(systems)
+            owners = {id(eq): s for s in systems for eq in s.vals}
             for key, items in variable_fronts(systems).items():
-                fronts[key] = [dict(equation=_equation(eq), objectives=list(values)) for eq, values in items]
+                fronts[key] = []
+                for eq, values in items:
+                    row = dict(equation=_equation(eq), objectives=list(values))
+                    labels = getattr(owners[id(eq)], 'objective_labels', None)
+                    if labels is not None:
+                        row['objective_labels'] = _json_value([label for label in labels if label['variable'] == key])
+                    fronts[key].append(row)
         else:
             ranked = [_system(system) for system in population]
         measurements = [dict(trajectory=_json_value(key), variable=variable, **_json_value(info))

@@ -220,3 +220,67 @@ def test_single_objective_candidate_history_preserves_ranked_result():
     eligible = [system for system in systems if not system['stamped'] and math.isfinite(system['objectives'][0])]
     best = min(system['objectives'][0] for system in eligible)
     assert result.cumulative_front == [system for system in eligible if system['objectives'][0] == best]
+
+@pytest.mark.parametrize('layout,metrics', [
+    ('single', ['l2_relative']),
+    ('single-instability', ['instability']),
+    ('default', ['wape', 'instability']),
+    ('records', ['wape', 'instability']),
+    ('legacy', ['wape', 'complexity']),
+])
+def test_objective_labels_follow_fits_and_survive_save_load(layout, metrics, tmp_path):
+    random.seed(19)
+    np.random.seed(19)
+    torch.manual_seed(19)
+    single = layout.startswith('single')
+    options = dict(system_rps_mode='repair') if single or layout == 'legacy' else {}
+    if single:
+        options.update(multiobjective_mode=False, max_deriv_order=2, data_fun_pow=2,
+                       equation_factors_max_number=2, discrepancy_metric='l2_relative',
+                       single_objective_metric='instability' if layout.endswith('instability') else 'discrepancy')
+    if layout == 'legacy':
+        options.update(engine='moeadd', second_objective='complexity')
+    if layout == 'records':
+        options.update(multisample_discrepancy='per_record', multisample_mode='joint')
+    variables = ['u'] if single else ['u', 'v']
+    expected = [dict(metric=m, variable=v) for m in metrics for v in variables]
+    if layout == 'records':
+        expected = [dict(label, trajectory=r) for r in (0, 1) for label in expected]
+    data = observations(engine='single' if single else 'nsga2-records' if layout == 'records' else None)
+    with search(**options) as session:
+        result = session.discover(data)
+        population = session._resulting_population
+        live = population if single else [s for level in population for s in level]
+        terminal = result.ranked if single else [s for level in result.levels for s in level]
+        assert live and len(live) == len(terminal)
+        for system, row in zip(live, terminal):
+            assert system.objective_labels == row['objective_labels'] == expected
+            np.testing.assert_array_equal(system.obj_fun, row['objectives'])
+            for label, value in zip(expected, row['objectives']):
+                equation = system.vals[label['variable']]
+                if layout == 'records':
+                    scores = (equation._record_wape if label['metric'] == 'wape'
+                              else equation._record_instability)
+                    measured = scores[label['trajectory']]
+                elif label['metric'] == 'complexity':
+                    from epde.eq_mo_objectives import equation_complexity
+                    measured = equation_complexity(system, equation_key=label['variable'])
+                elif label['metric'] == 'instability':
+                    measured = equation.coefficients_stability
+                else:
+                    measured = equation.fitness_value
+                assert value == measured
+    path = tmp_path / 'result.json'
+    result.save(path)
+    loaded = DiscoveryResult.load(path)
+    assert loaded.as_dict() == result.as_dict()
+    assert loaded.candidate_history['systems']
+    for row in loaded.candidate_history['systems']:
+        assert row['objective_labels'] == expected
+        assert len(row['objectives']) == len(expected)
+    if not single:
+        assert loaded.front == full_vector_front(terminal)
+        for key in variables:
+            for row in loaded.variable_fronts[key]:
+                assert row['objective_labels'] == [v for v in expected if v['variable'] == key]
+                assert len(row['objectives']) == len(row['objective_labels'])
