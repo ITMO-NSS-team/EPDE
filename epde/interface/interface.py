@@ -21,7 +21,7 @@ from copy import copy, deepcopy
 from weakref import WeakKeyDictionary, ref
 from typing import Union, Callable, List, Tuple, Dict
 from collections import OrderedDict
-from functools import reduce, singledispatchmethod
+from functools import singledispatchmethod
 
 import epde.globals as global_var
 from epde.interface import token_pool
@@ -1973,6 +1973,9 @@ class EpdeSearch(object):
         list of ``epde.structure.main_structures.SoEq objects``.
         '''
         self._require_fit()
+        if not self.multiobjective_mode or self._second_objective != 'complexity':
+            raise ValueError("This query requires a multiobjective search with "
+                             "second_objective='complexity'.")
         return self.optimizer.pareto_levels.get_by_complexity(complexity)
 
     @search_operation
@@ -2104,6 +2107,8 @@ class EpdeSearch(object):
 class ExperimentCombiner(object):
     def __init__(self, candidates: Union[ParetoLevels, List[SoEq], List[ParetoLevels]]):
         self.complexity_matched = self.get_complexities(candidates)
+        if not self.complexity_matched:
+            raise ValueError("No candidate equations to combine.")
         complexity_sets = [set() for i in self.complexity_matched[0][1]]
         for eq, complexity in self.complexity_matched:
             for idx, compl in enumerate(complexity):
@@ -2116,24 +2121,20 @@ class ExperimentCombiner(object):
 
     @get_complexities.register
     def _(self, candidates: list) -> list:
-        if isinstance(candidates[0], ParetoLevels):
-            return reduce(lambda x, y: x.append(y), [self.get_complexities(pareto_level) for 
-                                                    pareto_level in candidates], [])
-        elif isinstance(candidates[0], SoEq):
-            # Here we assume, that the number of objectives is even, having quality 
-            # and complexity for each equation
-            compl_objs_num = int(candidates[0].obj_fun.size/2)
-            # print(compl_objs_num)
-            return [(candidate, candidate.obj_fun[-compl_objs_num:]) for candidate in candidates]
-        else:
-            raise ValueError(f'Incorrect type of the equation, got {type(candidates[0])}')
-        
+        matched = []
+        for candidate in candidates:
+            if isinstance(candidate, ParetoLevels):
+                matched.extend(self.get_complexities(candidate))
+            elif isinstance(candidate, SoEq):
+                matched.append((candidate, candidate.complexity_values()))
+            else:
+                raise ValueError(f'Incorrect type of equation, got {type(candidate)}')
+        return matched
+
     @get_complexities.register
     def _(self, candidates: ParetoLevels) -> list:
-        eqs = reduce(lambda x, y: x.append(y), [self.get_complexities(level)  for 
-                                                level in candidates.levels], [])
-        return eqs
-        
+        return [match for level in candidates.levels for match in self.get_complexities(level)]
+
     def create_best_for_complexity(self, complexity: tuple, pool: TFPool):
         vars_to_describe = self.complexity_matched[0][0].vars_to_describe # Get dependent variables
         

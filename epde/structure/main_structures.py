@@ -1823,18 +1823,28 @@ class SoEq(CrossoverParticipant):
         assert callable(obj_funs) or all([callable(fun) for fun in obj_funs])
         self.obj_funs = obj_funs
 
+    def complexity_values(self):
+        """Read the explicit complexity objective in the legacy fitness/complexity layout."""
+        from epde.eq_mo_objectives import (
+            equation_complexity, equation_complexity_by_factors,
+            equation_complexity_by_terms, equation_fitness,
+        )
+        readers = self.obj_funs
+        if not (isinstance(readers, (list, tuple)) and len(readers) == 2
+                and readers[0] is equation_fitness and readers[1] in (
+                    equation_complexity, equation_complexity_by_factors, equation_complexity_by_terms)):
+            raise ValueError("This query requires the legacy fitness and complexity objectives. "
+                             "Use the full Pareto front for other objective layouts.")
+        return readers[1](self)
+
     def matches_complexitiy(self, complexity : Union[int, list]):
+        values = self.complexity_values()
         if isinstance(complexity, (int, float)):
-            complexity = [complexity,]
-
-        if not isinstance(complexity, list) or len(self.vars_to_describe) != len(complexity):
+            complexity = [complexity]
+        if not isinstance(complexity, list) or len(values) != len(complexity):
             raise ValueError('Incorrect list of complexities passed.')
-        adj_complexity = copy.copy(complexity)
-        for idx, compl in enumerate(adj_complexity):
-            if compl is None:
-                adj_complexity[idx] = self.obj_fun[-len(complexity) + idx]
-
-        return list(self.obj_fun[-len(adj_complexity):]) == adj_complexity
+        return all(requested is None or requested == value
+                   for requested, value in zip(complexity, values))
 
     def create(self, passed_equations: list = None):
         if passed_equations is None:

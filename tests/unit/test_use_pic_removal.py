@@ -307,3 +307,49 @@ class TestEpdeSearchWiring:
         search = EpdeSearch(second_objective=None,
                             verbose_params={'show_iter_idx': False})
         assert search._second_objective == 'instability'
+
+def test_legacy_complexity_query_and_combiner_preserve_per_equation_values():
+    from epde.interface.interface import EpdeSearch, ExperimentCombiner
+    from epde.optimizers.moeadd.moeadd import ParetoLevels
+
+    candidate = SoEq.__new__(SoEq)
+    candidate.vars_to_describe = ['u', 'v']
+    candidate.vals = {v: types.SimpleNamespace(complexity_calculated=True, complexity_value=c)
+                      for v, c in zip(candidate.vars_to_describe, [3, 5])}
+    candidate.use_legacy_multiobjective_function()
+    levels = ParetoLevels.__new__(ParetoLevels)
+    levels._levels = [[candidate], []]
+    search = EpdeSearch.__new__(EpdeSearch)
+    search.search_conducted = search.multiobjective_mode = True
+    search._second_objective = 'complexity'
+    search.optimizer = types.SimpleNamespace(pareto_levels=levels)
+    assert search.get_equations_by_complexity([None, 5]) == [candidate]
+    assert search.get_equations_by_complexity([5, 3]) == []
+    for source in ([candidate], levels, [levels]):
+        assert ExperimentCombiner(source).ordered_complexities == [[3], [5]]
+
+
+@pytest.mark.parametrize('per_record', [False, True])
+def test_control_combiner_rejects_instability_even_with_matching_vector_width(per_record):
+    from epde.eq_mo_objectives import RecordObjectives
+    from epde.interface.interface import ExperimentCombiner
+
+    candidate = SoEq.__new__(SoEq)
+    candidate.set_objective_functions([RecordObjectives([0, 1])] if per_record else
+                                      [equation_fitness, equation_terms_stability])
+    with pytest.raises(ValueError, match='requires the legacy fitness and complexity'):
+        ExperimentCombiner([candidate])
+    with pytest.raises(ValueError, match='requires the legacy fitness and complexity'):
+        candidate.matches_complexitiy(1)
+
+
+@pytest.mark.parametrize('multiobjective', [False, True])
+def test_public_complexity_query_requires_complexity_search(multiobjective):
+    from epde.interface.interface import EpdeSearch
+
+    search = EpdeSearch.__new__(EpdeSearch)
+    search.search_conducted = True
+    search.multiobjective_mode = multiobjective
+    search._second_objective = 'instability'
+    with pytest.raises(ValueError, match="second_objective='complexity'"):
+        search.get_equations_by_complexity(1)
