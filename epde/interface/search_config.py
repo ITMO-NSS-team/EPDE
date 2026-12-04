@@ -1002,8 +1002,9 @@ class EvolutionConfig:
     parent does not (e.g. an exact-v system for an exact-u one), so crossover
     can combine them. ``0`` leaves mating untouched.
 
-    ``engine`` is the multi-objective algorithm (one of :data:`ENGINES`):
-    ``'moeadd'`` (MOEA/DD, the default) or ``'nsga2'`` -- NSGA-II: binary
+    Single-objective searches use ``'single_objective'`` (SimpleOptimizer).
+    Multi-objective searches select between
+    ``'nsga2'`` (NSGA-II, the default) or ``'moeadd'`` (MOEA/DD). NSGA-II uses binary
     tournaments on (level, crowding), then the parents and offspring are
     sorted and cut back to the population size, crowding measured in each
     equation's own plane. Its archive keeps every system no archived system
@@ -1035,7 +1036,7 @@ class EvolutionConfig:
     operators: dict = field(default_factory=dict)
     niching: str = 'auto'
     complementary_mating_prob: float = 0.0
-    engine: str = 'moeadd'
+    engine: str = 'nsga2'
     planned_duplicates: str = 'auto'
     cross_slot_reorientation: bool = False
 
@@ -1046,8 +1047,8 @@ NICHING_MODES = ('system', 'per_equation', 'per_variable')
 #: What an assembled child planned as a duplicate does before its first fit; see
 #: :attr:`EvolutionConfig.planned_duplicates`.
 PLANNED_DUPLICATES = ('fit', 'mutate')
-#: The multi-objective algorithm; see :attr:`EvolutionConfig.engine`.
-ENGINES = ('moeadd', 'nsga2')
+#: Optimizer names used in resolved configurations and fitted identities.
+ENGINES = ('nsga2', 'moeadd', 'single_objective')
 #: ``early_stopping_patience='auto'`` outside plain-mode NSGA-II.
 DEFAULT_PATIENCE = 5
 
@@ -1796,10 +1797,12 @@ def _check_types(resolved: dict) -> None:
         raise ValueError(
             'evolution.engine must be one of {0}, instead got {1!r}.'.format(
                 list(ENGINES), engine))
+    if engine == 'single_objective' and resolved['objectives']['multiobjective_mode']:
+        raise ValueError("evolution.engine='single_objective' requires objectives.multiobjective_mode=False.")
+    if engine != 'single_objective' and not resolved['objectives']['multiobjective_mode']:
+        raise ValueError(f"evolution.engine={engine!r} requires objectives.multiobjective_mode=True. "
+                         "For a single-objective search, omit engine or use 'single_objective'.")
     if engine == 'nsga2':
-        if not resolved['objectives']['multiobjective_mode']:
-            raise ValueError(
-                "evolution.engine='nsga2' requires objectives.multiobjective_mode=True.")
         # The sector pick lives inside MOEA/DD's weight vectors. Per-equation
         # niching and complementary mating have NSGA-II forms (the truncation
         # and the tournament, epde.optimizers.nsga).
@@ -1909,6 +1912,11 @@ def load_search_config(user_config=None, overrides=None) -> SearchConfig:
     grouped = _group_overrides(overrides)
     for group, values in grouped.items():
         resolved[group].update(values)
+
+    # Resolve the mode's default only when neither user layer supplied an engine.
+    if (not resolved['objectives']['multiobjective_mode'] and 'engine' not in overrides
+            and 'engine' not in file_layer.get('evolution', {})):
+        resolved['evolution']['engine'] = 'single_objective'
 
     _normalise_metrics(resolved)
     _check_types(resolved)

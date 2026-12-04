@@ -144,7 +144,7 @@ class TestConfig:
 
     def test_it_needs_plain_target(self):
         with pytest.raises(ValueError, match="target_axes.*plain_target"):
-            _config(system_rps_mode='plain', system_rps_params={'target_axes': 0})
+            _config(engine='moeadd', system_rps_mode='plain', system_rps_params={'target_axes': 0})
         with pytest.raises(ValueError, match="target_axes.*plain_target"):
             _config(**UNIVERSAL, system_rps_params={'target_axes': {'u': 0}, 'plain_target': False})
         _config(**UNIVERSAL, system_rps_params={'target_axes': {'u': 0}})

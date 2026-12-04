@@ -84,7 +84,7 @@ def test_direct_operator_params_do_not_share_nested_values():
 
 @pytest.mark.parametrize(
     'multiobjective, selection_key, default_fraction',
-    [(True, 'MOEADDSelection', 0.2), (False, 'RouletteWheelSelection', 0.4)],
+    [(True, 'NSGASelection', 1.0), (False, 'RouletteWheelSelection', 0.4)],
 )
 def test_search_assembles_operator_params_from_its_config(
         multiobjective, selection_key, default_fraction):

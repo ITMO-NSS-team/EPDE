@@ -73,12 +73,19 @@ def _cycle():
 class TestTheSetting:
 
     def test_default_and_accepted(self):
-        assert load_search_config().evolution.engine == 'moeadd'
-        assert load_search_config(overrides={'engine': 'nsga2'}).evolution.engine == 'nsga2'
+        assert load_search_config().evolution.engine == 'nsga2'
+        assert load_search_config(overrides={'engine': 'moeadd'}).evolution.engine == 'moeadd'
+        assert load_search_config({'objectives': {'multiobjective_mode': False}}).evolution.engine == 'single_objective'
+        with epde.EpdeSearch(multiobjective_mode=False) as search:
+            assert search.config.as_dict()['evolution']['engine'] == 'single_objective'
+        with pytest.raises(ValueError, match='multiobjective'):
+            load_search_config({'evolution': {'engine': 'nsga2'}}, overrides={'multiobjective_mode': False})
 
     @pytest.mark.parametrize('overrides, match', [
         ({'engine': 'spea2'}, 'engine'),
         ({'engine': 'nsga2', 'multiobjective_mode': False}, 'multiobjective'),
+        ({'engine': 'moeadd', 'multiobjective_mode': False}, 'multiobjective'),
+        ({'engine': 'single_objective'}, 'multiobjective'),
         ({'engine': 'nsga2', 'system_rps_mode': 'assignment',
           'system_rps_params': {'variant_pick': 'sector'}}, 'variant_pick'),
     ])
@@ -519,7 +526,7 @@ class TestPerEquationNiching:
 
 def _fit(**kwargs):
     np.random.seed(0)
-    search = epde.EpdeSearch(verbose_params={'show_iter_idx': False}, engine='nsga2',
+    search = epde.EpdeSearch(verbose_params={'show_iter_idx': False},
                              discrepancy_metric='wape', instability_metric='dyad',
                              equation_terms_max_number=5, equation_factors_max_number=1,
                              data_fun_pow=1, **kwargs)

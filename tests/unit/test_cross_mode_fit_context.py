@@ -14,7 +14,7 @@ from test_evaluation_context import _fit_result, _host, _prepare_fit, _system
 
 def _search(mode, engine):
     single = engine == 'single_objective'
-    return EpdeSearch(system_rps_mode=mode, engine='moeadd' if single else engine,
+    return EpdeSearch(system_rps_mode=mode, engine=engine,
                       multiobjective_mode=not single, single_objective_metric='instability',
                       default_preprocessor_type='FD',
                       boundary_width=2, data_fun_pow=1, instability_metric='dyad',

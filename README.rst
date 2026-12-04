@@ -61,6 +61,11 @@ sharing axis names, variables, and a search configuration.
 
 Each result records the target factors, other terms and their fitted
 coefficients, the intercept, token parameters, and measurement geometry.
+Multiobjective searches use NSGA-II by default. To run the older MOEA/DD
+engine, pass ``engine='moeadd'`` to ``EpdeSearch``. The sparsity operator
+is configured separately with ``sparsity_cls``.
+Set ``multiobjective_mode=False`` to use ``SimpleOptimizer``. Its resolved
+engine name is ``'single_objective'``.
 For multiobjective searches, ``result.front`` returns every system with a finite
 objective vector that is nondominated across all exported levels. It minimizes
 every stored objective and preserves exact ties in their original level order.

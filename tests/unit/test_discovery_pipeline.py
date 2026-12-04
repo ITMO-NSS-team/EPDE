@@ -20,7 +20,7 @@ def observations(offset=0, engine=None):
 
 
 def search(**options):
-    cfg = dict(engine='nsga2', system_rps_mode='plain', default_preprocessor_type='FD',
+    cfg = dict(system_rps_mode='plain', default_preprocessor_type='FD',
                population_size=5, training_epochs=1, equation_terms_max_number=3,
                instability_metric='dyad', boundary_width=2, verbose_params={'show_iter_idx': False})
     return EpdeSearch(**dict(cfg, **options))
@@ -285,10 +285,11 @@ def engine_search(engine):
         options.update(evaluation_form=engine.split('-')[1], early_stopping_patience=1)
         if engine == 'nsga2-weak-reorientation':
             options.update(cross_slot_reorientation=True)
-    elif engine != 'nsga2':
-        options.update(engine='moeadd', system_rps_mode='repair', multiobjective_mode=engine != 'single')
-    if engine == 'single':
-        options.update(max_deriv_order=2, data_fun_pow=2, equation_factors_max_number=2)
+    elif engine == 'single':
+        options.update(multiobjective_mode=False, system_rps_mode='repair', max_deriv_order=2,
+                       data_fun_pow=2, equation_factors_max_number=2)
+    elif engine == 'moeadd':
+        options.update(engine='moeadd', system_rps_mode='repair')
     return search(**options)
 
 
@@ -548,21 +549,25 @@ def test_create_pool_binds_stored_jet_axis_to_different_record_grids():
 
 
 def test_interrupted_checkpoint_write_preserves_previous_epoch(monkeypatch, tmp_path):
+    from zipfile import ZipFile
     from epde.interface.checkpoint import _Writer
     d = observations(engine='single')
     path = tmp_path / 'run.zip'
-    kwargs = dict(engine='moeadd', system_rps_mode='repair', multiobjective_mode=False,
+    kwargs = dict(system_rps_mode='repair', multiobjective_mode=False,
                   training_epochs=1, max_deriv_order=2, equation_factors_max_number=2, data_fun_pow=2)
     np.random.seed(9)
     with search(**kwargs) as s:
         expected = s.discover(d, checkpoint=path)
     original = path.read_bytes()
+    with ZipFile(path) as saved:
+        manifest = json.loads(saved.read('manifest.json'))
+    assert manifest['config']['evolution']['engine'] == 'single_objective'
 
     def fail(write, state):
         raise OSError('injected checkpoint write failure')
 
     monkeypatch.setattr(_Writer, 'dump', fail)
-    with search(**kwargs) as s:
+    with search(engine='single_objective', **kwargs) as s:
         assert s.resume(path, d) == expected
         with pytest.raises(OSError, match='injected'):
             s.resume(path, d, total_epochs=2)

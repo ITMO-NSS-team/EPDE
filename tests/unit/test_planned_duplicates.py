@@ -143,7 +143,7 @@ class TestConfig:
             assert resolve_planned_duplicates(value, 'system', 'plain', 'moeadd') == value
             assert resolve_planned_duplicates(value, 'auto', 'plain', 'nsga2') == value
 
-    @pytest.mark.parametrize('extra', [{}, {'system_rps_mode': 'plain'},
+    @pytest.mark.parametrize('extra', [{}, {'system_rps_mode': 'plain', 'engine': 'moeadd'},
                                        {'system_rps_mode': 'plain', 'engine': 'nsga2', 'niching': 'system'},
                                        {'system_rps_mode': 'plain', 'engine': 'nsga2', 'niching': 'per_equation'}])
     def test_auto_is_accepted_where_mutate_is_refused(self, extra):
@@ -153,7 +153,7 @@ class TestConfig:
         with pytest.raises(ValueError, match='planned_duplicates must be one of'):
             _config(planned_duplicates='skip', **UNIVERSAL)
 
-    @pytest.mark.parametrize('extra', [{}, {'system_rps_mode': 'plain'},
+    @pytest.mark.parametrize('extra', [{}, {'system_rps_mode': 'plain', 'engine': 'moeadd'},
                                        {'system_rps_mode': 'plain', 'engine': 'nsga2', 'niching': 'system'},
                                        {'system_rps_mode': 'plain', 'engine': 'nsga2', 'niching': 'per_equation'}])
     def test_mutate_is_refused_outside_per_variable_niching(self, extra):

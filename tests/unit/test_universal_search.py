@@ -48,7 +48,7 @@ def _resolved(cfg):
 class TestSettings:
 
     def test_plain_nsga2_resolves_to_the_universal_search(self):
-        cfg = _load(system_rps_mode='plain', engine='nsga2', evaluation_form='weak')
+        cfg = _load(system_rps_mode='plain', evaluation_form='weak')
         # The config keeps the declared 'auto'; the readers resolve it.
         assert (cfg.evolution.niching, cfg.evolution.early_stopping_patience) == ('auto', 'auto')
         assert cfg.search_space.system_rps_params == SYSTEM_RPS_PARAMS['plain']
@@ -66,8 +66,8 @@ class TestSettings:
         assert resolve_plain_params(cfg)['fill_probability'] == 0.25
 
     @pytest.mark.parametrize('overrides', [
-        {}, {'system_rps_mode': 'plain'}, {'engine': 'nsga2'},
-        {'system_rps_mode': 'plain', 'evaluation_form': 'weak'}])
+        {}, {'system_rps_mode': 'plain', 'engine': 'moeadd'}, {'engine': 'nsga2'},
+        {'system_rps_mode': 'plain', 'engine': 'moeadd', 'evaluation_form': 'weak'}])
     def test_anything_else_keeps_the_bare_mode(self, overrides):
         niching, patience, plain = _resolved(_load(**overrides))
         assert (niching, patience) == ('system', 5)
@@ -94,7 +94,7 @@ class TestSettings:
 
     @pytest.mark.parametrize('overrides, match', [
         ({'niching': 'per_variable'}, 'per_variable'),
-        ({'system_rps_mode': 'plain', 'niching': 'per_variable'}, 'per_variable'),
+        ({'system_rps_mode': 'plain', 'engine': 'moeadd', 'niching': 'per_variable'}, 'per_variable'),
         ({'engine': 'nsga2', 'niching': 'per_variable'}, 'per_variable'),
         ({'system_rps_mode': 'plain', 'engine': 'nsga2', 'complementary_mating_prob': 0.5},
          'complementary_mating_prob'),

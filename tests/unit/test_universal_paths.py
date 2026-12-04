@@ -45,7 +45,7 @@ LIVE_FACTORS = {'factors_num': [1, 2], 'probas': [0.65, 0.35]}
 RANGES = [(0.0, 4 * np.pi)]
 #: Plain-mode NSGA-II, the universal search, and the bare plain mode of the default engine.
 UNIVERSAL = {'system_rps_mode': 'plain', 'engine': 'nsga2'}
-BARE = {'system_rps_mode': 'plain'}
+BARE = {'system_rps_mode': 'plain', 'engine': 'moeadd'}
 
 
 # ---------------------------------------------------------------------------

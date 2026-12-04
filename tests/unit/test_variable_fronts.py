@@ -32,8 +32,8 @@ from epde.optimizers.nsga import per_variable as PV
 def _search(engine='nsga2', **extra):
     """A small two-variable search: four terms, population 8, two epochs."""
     if engine == 'nsga2':
-        extra.update(engine='nsga2', system_rps_mode='plain')
-    search = epde.EpdeSearch(verbose_params={'show_iter_idx': False}, discrepancy_metric='wape',
+        extra.update(system_rps_mode='plain')
+    search = epde.EpdeSearch(engine=engine, verbose_params={'show_iter_idx': False}, discrepancy_metric='wape',
                              instability_metric='dyad', equation_terms_max_number=4,
                              equation_factors_max_number=1, data_fun_pow=1, population_size=8,
                              training_epochs=2, **extra)

@@ -521,7 +521,7 @@ class TestAutoPopulation:
         monkeypatch.setattr(search_config, 'AUTO_POPULATION_FLOOR', 2)
         monkeypatch.setattr(search_config, 'AUTO_POPULATION_CEILING', 40)
         np.random.seed(0)
-        search = _search('FD', training_epochs=1, equation_terms_max_number=3,
+        search = _search('FD', engine='moeadd', training_epochs=1, equation_terms_max_number=3,
                          equation_factors_max_number=2, neighbors_number=1,
                          operators={'InitialParetoLevelSorting': {'uniqueness_attempt_limit': 10}})
         trajectory = _trajectory_1d(search)
@@ -542,7 +542,7 @@ class TestAutoPopulation:
         monkeypatch.setattr(search_config, 'AUTO_POPULATION_FLOOR', 3)
         monkeypatch.setattr(search_config, 'AUTO_POPULATION_CEILING', 40)
         np.random.seed(0)
-        search = _search('FD', training_epochs=0, equation_terms_max_number=3,
+        search = _search('FD', engine='moeadd', training_epochs=0, equation_terms_max_number=3,
                          equation_factors_max_number=2, neighbors_number=1,
                          operators={'InitialParetoLevelSorting': {'uniqueness_attempt_limit': 5}})
         search.fit(data=[_trajectory_1d(search)], max_deriv_order=(1,),

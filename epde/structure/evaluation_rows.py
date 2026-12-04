@@ -99,8 +99,7 @@ def search_fit_identity(config=None, *, mode=None):
     if config is None:
         from epde.interface.search_config import active_config
         config = active_config()
-    optimizer = config.evolution.engine if config.objectives.multiobjective_mode else 'single_objective'
-    return optimizer, config.search_space.system_rps_mode if mode is None else mode
+    return config.evolution.engine, config.search_space.system_rps_mode if mode is None else mode
 
 
 def validate_fit_identity(equations, identity):

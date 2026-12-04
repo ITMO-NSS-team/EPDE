@@ -203,7 +203,7 @@ class TestTheFit:
                        if term.contains_deriv('u') and term.contains_deriv('v'))
         for eq in system.vals:
             eq._plain_genes = plain_fit.target_gene(product)
-        _run(system)
+        _run(system, system_rps_params={'variable_order': 'fixed', 'plain_target': False})
         u_target, v_target = system.vals['u'].target, system.vals['v'].target
         assert u_target.factors_labels == product.factors_labels   # the first equation keeps it
         assert v_target.factors_labels != product.factors_labels
@@ -223,7 +223,7 @@ class TestTheFit:
         monkeypatch.setattr(plain_fit, '_ensure_own_derivative',
                             lambda eq, max_iter=100: eq.main_var_to_explain != 'v' and original(eq))
         from epde.operators.common.objectives import LOSS_NAN_VAL
-        system = _run(_fresh(uv_pool))
+        system = _run(_fresh(uv_pool), system_rps_params={'plain_target': False})
         assert system.vals['v'].fitness_value >= LOSS_NAN_VAL
         assert system.vals['u'].fitness_value < LOSS_NAN_VAL
 
@@ -670,7 +670,7 @@ class TestTheFirstLevelRule:
         monkeypatch.setattr(moeadd_specific._FirstLevelCount, 'holds',
                             lambda self: len(self.members) >= 6)
         np.random.seed(0)
-        search = epde.EpdeSearch(verbose_params={'show_iter_idx': False}, population_size=4,
+        search = epde.EpdeSearch(engine='moeadd', verbose_params={'show_iter_idx': False}, population_size=4,
                                  training_epochs=0, equation_terms_max_number=3,
                                  equation_factors_max_number=2, neighbors_number=1)
         search.set_preprocessor(default_preprocessor_type='FD', preprocessor_kwargs={})
@@ -698,7 +698,7 @@ class TestTheFirstLevelRule:
         monkeypatch.setattr(moeadd_specific._FirstLevelCount, 'holds',
                             lambda self: len(self.members) >= 6)
         np.random.seed(0)
-        search = epde.EpdeSearch(verbose_params={'show_iter_idx': False}, population_size=4,
+        search = epde.EpdeSearch(engine='moeadd', verbose_params={'show_iter_idx': False}, population_size=4,
                                  training_epochs=0, equation_terms_max_number=3,
                                  equation_factors_max_number=2, neighbors_number=1)
         search.set_preprocessor(default_preprocessor_type='FD', preprocessor_kwargs={})
