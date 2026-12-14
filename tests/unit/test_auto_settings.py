@@ -475,8 +475,9 @@ class TestAutoEpochs:
         with pytest.raises(ValueError, match='early_stopping_patience'):
             search.set_moeadd_params(early_stopping_patience=0)
         search.set_moeadd_params(early_stopping_patience='auto')
-        assert search.optimizer_exec_params['patience'] == 5
-        assert EpdeSearch(verbose_params={'show_iter_idx': False}).optimizer_exec_params['patience'] == 5
+        assert search.optimizer_exec_params['patience'] is None
+        assert EpdeSearch(verbose_params={'show_iter_idx': False}).optimizer_exec_params['patience'] is None
+        assert EpdeSearch(verbose_params={'show_iter_idx': False}, system_rps_mode='repair').optimizer_exec_params['patience'] == 5
 
     def test_the_floor_covers_every_equation_under_per_equation_niching(self, monkeypatch):
         monkeypatch.setattr(search_config, 'AUTO_POPULATION_FLOOR', 2)

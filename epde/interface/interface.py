@@ -70,7 +70,7 @@ from epde.structure.evaluation_rows import search_fit_identity
 from epde.interface.token_family import TFPool, TokenFamily
 from epde.interface.type_checks import *
 from epde.interface.prepared_tokens import (PreparedTokens, CustomTokens, CacheStoredTokens, GridTokens, DataPolynomials,
-                                            ControlVarTokens, TrigonometricTokens)
+                                            ControlVarTokens, TrigonometricTokens, UnitConstantToken)
 from epde.integrate import BoundaryConditions, SolverAdapter, SystemSolverInterface
 
 
@@ -1021,7 +1021,7 @@ class EpdeSearch(object):
                      and active_config().domain.evaluation_form == 'forward'
                      and getattr(trajectory._preprocessor_pipeline, 'defer_for_forward', False)
                      and trajectory._derivs is None
-                     and all(type(family) in (GridTokens, TrigonometricTokens, CacheStoredTokens)
+                     and all(type(family) in (GridTokens, TrigonometricTokens, CacheStoredTokens, UnitConstantToken)
                              for family in additional_tokens))
             if defer:
                 trajectory.build(max_deriv_order, data_fun_pow, deriv_fun_pow, force=force, pointwise=False)

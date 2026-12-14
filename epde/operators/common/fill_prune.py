@@ -217,6 +217,8 @@ def _enumerate(pool, cfg, frequency_grids=None) -> dict:
             return
         first = not seq
         for family in families:
+            if family.status.get('standalone_only', False) and n > 1:
+                continue
             if first and not (family.status['meaningful'] or getattr(family, 'variable', None) in all_vars):
                 continue
             for tok in family.tokens:

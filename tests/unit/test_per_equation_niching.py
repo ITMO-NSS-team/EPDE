@@ -168,7 +168,7 @@ class TestTheMating:
     def test_the_partner_is_complementary(self):
         population = [S1, S2, S3, S4, S5]
         np.random.seed(0)
-        with using_config(complementary_mating_prob=1.0):
+        with using_config(niching='system', complementary_mating_prob=1.0):
             for _ in range(20):
                 idx, pair = SEL._complementary_partner(population, np.array([0, 4]))
                 assert int(idx[0]) == 0 and int(idx[1]) in (1, 2)
@@ -228,9 +228,10 @@ class TestTheSettings:
         cfg = load_search_config()
         evo = cfg.evolution
         assert evo.niching == 'auto' and evo.complementary_mating_prob == 0.0
-        # 'auto' is 'system' everywhere except plain-mode NSGA-II.
+        # 'auto' is 'per_variable' under default plain-mode NSGA-II, and 'system' under repair.
         assert resolve_niching(evo.niching, cfg.search_space.system_rps_mode,
-                               evo.engine) == 'system'
+                               evo.engine) == 'per_variable'
+        assert resolve_niching(evo.niching, 'repair', evo.engine) == 'system'
 
     @pytest.mark.parametrize('overrides', [{'niching': 'islands'},
                                            {'complementary_mating_prob': 1.5},

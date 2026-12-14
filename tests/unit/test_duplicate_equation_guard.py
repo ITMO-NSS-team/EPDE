@@ -115,8 +115,9 @@ def _soeq_selector(on_apply=None):
 
 
 def _run(selector, system):
-    """Apply ``selector`` and return the warning messages it raised."""
-    with warnings.catch_warnings(record=True) as caught:
+    """Apply ``selector`` (repair-mode guard) and return the warning messages it raised."""
+    from conftest import using_config
+    with using_config(system_rps_mode='repair'), warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always')
         selector.apply(system, {})
     return [str(w.message) for w in caught]

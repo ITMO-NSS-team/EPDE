@@ -25,7 +25,7 @@ import numpy as np
 import pytest
 
 import epde.operators.common.right_part_selection as rps
-from epde.interface.search_config import load_search_config
+from epde.interface.search_config import SYSTEM_RPS_PARAMS, load_search_config
 from epde.operators.multiobjective.moeadd_specific import (_debug_assert_rps_unique,
                                                            has_degenerate_equation)
 
@@ -96,7 +96,7 @@ class TestTheSettings:
 
     def test_defaults(self):
         cfg = load_search_config().search_space
-        assert cfg.system_rps_mode == 'repair' and cfg.system_rps_params == {}
+        assert cfg.system_rps_mode == 'plain' and cfg.system_rps_params == SYSTEM_RPS_PARAMS['plain']
         params = load_search_config(overrides={'system_rps_mode': 'assignment'}
                                     ).search_space.system_rps_params
         assert params == {'selected_terms_max_number': None, 'screen_size': None,

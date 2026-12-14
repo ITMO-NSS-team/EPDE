@@ -58,6 +58,16 @@ from test_rps_single_equation_paths import (  # noqa: F401
     DU, DV, U_TOKEN, V_TOKEN, _assert_declined, _selector, _stub_fit, _terms,
     _translated_u_equation, _u_equation, no_draws, uv_pool)
 
+
+@pytest.fixture(autouse=True)
+def _repair_mode_config():
+    from epde.interface.search_config import active_config
+    if active_config().search_space.system_rps_mode == 'repair':
+        yield
+        return
+    with using_config(system_rps_mode='repair'):
+        yield
+
 U_DU = f'{U_TOKEN} * {DU}'
 V_DU = f'{V_TOKEN} * {DU}'
 D2U = 'd^2u/dx0^2{power: 1.0}'
@@ -167,7 +177,8 @@ def probe_pool():
     rows, above the instability metrics' row floors."""
     import epde
     from epde.interface.prepared_tokens import GridTokens
-    search = epde.EpdeSearch(use_solver=False, verbose_params={'show_iter_idx': False},
+    search = epde.EpdeSearch(use_solver=False, system_rps_mode='repair',
+                             verbose_params={'show_iter_idx': False},
                              equation_terms_max_number=3, equation_factors_max_number=2)
     search.set_preprocessor(default_preprocessor_type='FD', preprocessor_kwargs={})
     t = np.linspace(0.0, 4.0, 80)
@@ -189,7 +200,8 @@ def second_order_probe_pool():
     and ``uv_pool``'s."""
     import epde
     from epde.interface.prepared_tokens import GridTokens, TrigonometricTokens
-    search = epde.EpdeSearch(use_solver=False, verbose_params={'show_iter_idx': False},
+    search = epde.EpdeSearch(use_solver=False, system_rps_mode='repair',
+                             verbose_params={'show_iter_idx': False},
                              equation_terms_max_number=4, equation_factors_max_number=2)
     search.set_preprocessor(default_preprocessor_type='FD', preprocessor_kwargs={})
     t = np.linspace(0.0, 4.0, 60)

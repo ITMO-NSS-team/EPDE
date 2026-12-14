@@ -117,6 +117,8 @@ def _factor(factor, jet: _Jet, ndim: int):
     token this test does not differentiate."""
     power = _param(factor, 'power', 1.0)
     zero = np.zeros(jet.n)
+    if getattr(factor, 'status', {}).get('standalone_only', False):
+        return np.ones(jet.n), [zero] * ndim
     symbol = getattr(factor, 'status', {}).get('jet_symbols', {}).get(getattr(factor, 'label', None))
     if symbol is None:
         if factor.deriv_code is not None:

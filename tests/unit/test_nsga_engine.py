@@ -463,8 +463,9 @@ class TestPerEquationNiching:
 
     def test_a_front_holder_survives_where_levels_alone_drop_it(self):
         n, x, v, q = _holders_fixture()
-        plain = _bare([n, x, v, q], mu=3)
-        plain._truncate()
+        with using_config(niching='system'):
+            plain = _bare([n, x, v, q], mu=3)
+            plain._truncate()
         assert {m.name for m in plain.pareto_levels.population} == {'N', 'V', 'Q'}
         with using_config(niching='per_equation'):
             niched = _bare([n, x, v, q], mu=3)
@@ -513,7 +514,7 @@ class TestPerEquationNiching:
         selection = NSGASelection(['parents_fraction'])
         selection.params = {'parents_fraction': 1.0}
         np.random.seed(1)
-        with using_config(complementary_mating_prob=1.0):
+        with using_config(niching='system', complementary_mating_prob=1.0):
             selection.apply(levels, {})
         first, second = levels.forced_pair
         holders = {'u': {'X', 'V'}, 'v': {'Q'}}

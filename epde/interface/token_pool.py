@@ -5,7 +5,7 @@ import warnings
 import numpy as np
 
 import epde.globals as global_var
-from epde.interface.prepared_tokens import ControlVarTokens, PreparedTokens, TrigonometricTokens
+from epde.interface.prepared_tokens import ControlVarTokens, PreparedTokens, TrigonometricTokens, UnitConstantToken
 from epde.interface.search_config import UNSET, build_tokens
 from epde.interface.token_family import TFPool, TokenFamily
 
@@ -46,11 +46,19 @@ def resolve_settings(config, max_deriv_order, data_fun_pow, deriv_fun_pow):
 def resolve_families(config, additional_tokens) -> list:
     """Append call-site token families to the families declared in the configuration."""
     families = build_tokens(config.search_space.tokens)
-    if additional_tokens is None:
-        return families
-    if isinstance(additional_tokens, (TokenFamily, PreparedTokens)):
-        additional_tokens = [additional_tokens]
-    return families + list(additional_tokens)
+    if additional_tokens is not None:
+        if isinstance(additional_tokens, (TokenFamily, PreparedTokens)):
+            additional_tokens = [additional_tokens]
+        families = families + list(additional_tokens)
+    if (config.search_space.system_rps_mode == 'plain'
+            and config.search_space.system_rps_params.get('constant_token', True)):
+        has_unit_const = any(
+            (f if isinstance(f, TokenFamily) else f.token_family).status.get('standalone_only', False)
+            for f in families
+        )
+        if not has_unit_const:
+            families = families + [UnitConstantToken()]
+    return families
 
 
 def family_key(family) -> tuple:

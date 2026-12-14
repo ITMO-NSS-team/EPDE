@@ -472,12 +472,14 @@ def _versions(equation, cap, coeff_calc, coeff_args, host, host_args, *, context
             kept = [j for j, skip in zip(predictors, excluded) if not skip]
             if any(fitted_factors(equation.structure[j]) for j in kept):
                 versions = []
-                for constant in ([False, True] if len(kept) < cap else [False]):
+                use_const_token = plain_params().get('constant_token', True)
+                const_modes = [False] if use_const_token else ([False, True] if len(kept) < cap else [False])
+                for constant in const_modes:
                     variant = call_with_context(fit_support, context, equation, kept, constant, rows)
                     if variant is not None:
                         versions.extend(call_with_context(_linear_versions, context, variant, cap,
                                                           coeff_calc, coeff_args, host, host_args, constant))
-                return _pareto_versions(versions, host)
+                return versions if len(versions) <= 1 else _pareto_versions(versions, host)
     return call_with_context(_linear_versions, context, equation, cap, coeff_calc, coeff_args,
                              host, host_args)
 
@@ -604,9 +606,13 @@ def _fit_linear_versions(equation, cap, coeff_calc, coeff_args, host, host_args,
     if not cols:
         return []
     every_feature = sum(1 << j for j in cols)
-    masks = [every_feature] + ([every_feature | (1 << p)] if len(cols) + 1 <= cap else [])
-    if intercept is not None:
-        masks = [mask for mask in masks if bool(mask >> p) == intercept]
+    use_const_token = plain_params().get('constant_token', True)
+    if intercept is None and use_const_token:
+        masks = [every_feature]
+    else:
+        masks = [every_feature] + ([every_feature | (1 << p)] if len(cols) + 1 <= cap else [])
+        if intercept is not None:
+            masks = [mask for mask in masks if bool(mask >> p) == intercept]
 
     shared_coefficients = full_rank = None
     if joint:

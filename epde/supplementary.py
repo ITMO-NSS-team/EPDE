@@ -346,6 +346,10 @@ def detect_similar_terms(base_equation_1, base_equation_2):
     return [same_terms_from_eq1, similar_terms_from_eq1, different_terms_from_eq1], [same_terms_from_eq2, similar_terms_from_eq2, different_terms_from_eq2]
 
 def filter_powers(gene):
+    if len(gene) > 1:
+        non_standalone = [f for f in gene if not getattr(f, 'status', {}).get('standalone_only', False)]
+        if non_standalone:
+            gene = non_standalone
     gene_filtered = []
 
     for token_idx in range(len(gene)):

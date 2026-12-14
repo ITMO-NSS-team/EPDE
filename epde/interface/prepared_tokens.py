@@ -25,8 +25,8 @@ from epde.interface.token_frequencies import frequency_grid
 from epde.cache.cache_refactored import uploadSimpleTokens, prepareVarTensor #upload_simple_tokens, prepareVarTensor  # np_ndarray_section,
 
 from epde.evaluators import CustomEvaluator, EvaluatorTemplate, trigonometric_evaluator, \
-     simple_function_evaluator, const_evaluator, const_grad_evaluator, grid_evaluator, \
-     velocity_evaluator, velocity_grad_evaluators, phased_sine_evaluator, sign_evaluator
+     simple_function_evaluator, const_evaluator, const_grad_evaluator, unit_const_evaluator, \
+     grid_evaluator, velocity_evaluator, velocity_grad_evaluators, phased_sine_evaluator, sign_evaluator
 
 class PreparedTokens(ABC):
     """
@@ -769,6 +769,26 @@ class ExternalDerivativesTokens(CustomTokens):
             _, derivatives = preprocesser.run(t_vals, grid=grid, max_order=self.d_ords)
 
             uploadSimpleTokens(self.deriv_names[t_key], cache = cache, tensors = derivatives, subcache_ID = traj_id)
+
+
+class UnitConstantToken(PreparedTokens):
+    """Standalone unit constant token ('1') representing an explicit intercept gene in the search space."""
+
+    def __init__(self):
+        self._token_family = TokenFamily(token_type='unit_constant')
+        self._token_family.set_status(
+            demands_equation=False,
+            meaningful=True,
+            s_and_d_merged=True,
+            unique_specific_token=True,
+            unique_token_type=True,
+            requires_grid=True,
+            non_default_power=False,
+            available_at_origin=True,
+            standalone_only=True,
+        )
+        self._token_family.set_params(['1'], OrderedDict([('power', (1, 1))]), {'power': 0})
+        self._token_family.set_evaluator(unit_const_evaluator)
 
 
 class ConstantToken(PreparedTokens):

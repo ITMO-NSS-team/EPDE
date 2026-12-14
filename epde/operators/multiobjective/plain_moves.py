@@ -150,8 +150,10 @@ def _add_factor(term, cap) -> bool:
     from epde.structure.main_structures import Term
     if len(term.structure) >= cap:
         return False
+    if len(term.structure) == 1 and term.structure[0].status.get('standalone_only', False):
+        return False
     extra = Term(term.pool, max_factors_in_term=1).structure[0]
-    if extra.label in {f.label for f in term.structure}:
+    if extra.status.get('standalone_only', False) or extra.label in {f.label for f in term.structure}:
         return False
     term.structure = term.structure + [extra]
     return True
@@ -174,7 +176,8 @@ def _factor_move(equation) -> bool:
     from epde.operators.common.fill_prune import factor_cap
     cap = factor_cap(equation)
     target = gene_term(equation)
-    features = [t for t in equation.structure if t is not target]
+    features = [t for t in equation.structure
+                if t is not target and not (len(t.structure) == 1 and t.structure[0].status.get('standalone_only', False))]
     if not features:
         return False
     term = features[np.random.randint(len(features))]

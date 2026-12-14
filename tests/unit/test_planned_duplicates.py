@@ -127,7 +127,7 @@ class TestConfig:
     @pytest.mark.parametrize('extra, expected', [
         (UNIVERSAL, 'mutate'),
         ({**UNIVERSAL, 'niching': 'per_variable'}, 'mutate'),
-        ({}, 'fit'),
+        ({'system_rps_mode': 'repair'}, 'fit'),
         ({'system_rps_mode': 'plain', 'engine': 'moeadd'}, 'fit'),
         ({**UNIVERSAL, 'niching': 'system'}, 'fit'),
         ({**UNIVERSAL, 'niching': 'per_equation'}, 'fit')])
@@ -153,7 +153,7 @@ class TestConfig:
         with pytest.raises(ValueError, match='planned_duplicates must be one of'):
             _config(planned_duplicates='skip', **UNIVERSAL)
 
-    @pytest.mark.parametrize('extra', [{}, {'system_rps_mode': 'plain', 'engine': 'moeadd'},
+    @pytest.mark.parametrize('extra', [{'system_rps_mode': 'repair'}, {'system_rps_mode': 'plain', 'engine': 'moeadd'},
                                        {'system_rps_mode': 'plain', 'engine': 'nsga2', 'niching': 'system'},
                                        {'system_rps_mode': 'plain', 'engine': 'nsga2', 'niching': 'per_equation'}])
     def test_mutate_is_refused_outside_per_variable_niching(self, extra):
@@ -170,7 +170,7 @@ class TestConfig:
         assert _search(planned_duplicates='mutate')._config.evolution.planned_duplicates == 'mutate'
         assert _search()._config.evolution.planned_duplicates == 'auto'
         with pytest.raises(ValueError, match='planned_duplicates'):
-            epde.EpdeSearch(planned_duplicates='mutate')
+            epde.EpdeSearch(system_rps_mode='repair', planned_duplicates='mutate')
 
 
 # ---------------------------------------------------------------------------

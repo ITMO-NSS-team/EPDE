@@ -293,7 +293,7 @@ def test_frequency_enters_native_score_and_nontrig_replay_is_exact():
         assert _param(recovered, 'freq') == pytest.approx(omega, rel=.01)
         assert child.fitness_calculated
     assert _param(cos, 'freq') == 8.
-    assert {key[-1] for key in rows.frequency_fits} == {False, True}
+    assert {key[-1] for key in rows.frequency_fits} == {False}
     solves = rows.frequency_solves
     plain_fit._versions(eq, 2, coefs, {}, host, {})
     assert rows.frequency_solves == solves > 0

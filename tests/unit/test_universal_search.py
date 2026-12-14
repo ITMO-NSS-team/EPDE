@@ -66,7 +66,8 @@ class TestSettings:
         assert resolve_plain_params(cfg)['fill_probability'] == 0.25
 
     @pytest.mark.parametrize('overrides', [
-        {}, {'system_rps_mode': 'plain', 'engine': 'moeadd'}, {'engine': 'nsga2'},
+        {'system_rps_mode': 'repair'}, {'system_rps_mode': 'plain', 'engine': 'moeadd'},
+        {'system_rps_mode': 'repair', 'engine': 'nsga2'},
         {'system_rps_mode': 'plain', 'engine': 'moeadd', 'evaluation_form': 'weak'}])
     def test_anything_else_keeps_the_bare_mode(self, overrides):
         niching, patience, plain = _resolved(_load(**overrides))
@@ -93,9 +94,9 @@ class TestSettings:
             assert params[key] == 'auto'
 
     @pytest.mark.parametrize('overrides, match', [
-        ({'niching': 'per_variable'}, 'per_variable'),
+        ({'system_rps_mode': 'repair', 'niching': 'per_variable'}, 'per_variable'),
         ({'system_rps_mode': 'plain', 'engine': 'moeadd', 'niching': 'per_variable'}, 'per_variable'),
-        ({'engine': 'nsga2', 'niching': 'per_variable'}, 'per_variable'),
+        ({'system_rps_mode': 'repair', 'engine': 'nsga2', 'niching': 'per_variable'}, 'per_variable'),
         ({'system_rps_mode': 'plain', 'engine': 'nsga2', 'complementary_mating_prob': 0.5},
          'complementary_mating_prob'),
         ({'system_rps_mode': 'plain', 'engine': 'nsga2',

@@ -178,6 +178,10 @@ def phased_sine_1d_np(*grids, **kwargs):
 #     coordwise_elems = kwargs['freq'] * 2*torch.pi*(grids[0] + kwargs['phase']/kwargs['freq']) 
 #     return torch.pow(torch.sin(coordwise_elems), kwargs['power'])
 
+def unit_const_eval_fun_np(*grids, **kwargs):
+    return np.ones_like(grids[0], dtype=float)
+
+
 def const_eval_fun_np(*grids, **kwargs):
     return np.full_like(a=grids[0], fill_value=kwargs['value'])
 
@@ -288,6 +292,10 @@ grid_evaluator = CustomEvaluator(evaluation_functions_np = grid_eval_fun_np,
 inverse_function_evaluator = CustomEvaluator(evaluation_functions_np = inverse_eval_fun_np,
                                              eval_fun_params_labels=['dim', 'power'],
                                              native_vectorized=True)
+
+unit_const_evaluator = CustomEvaluator(evaluation_functions_np=unit_const_eval_fun_np,
+                                       eval_fun_params_labels=['power'],
+                                       native_vectorized=True)
 
 const_evaluator = CustomEvaluator(evaluation_functions_np = const_eval_fun_np,
                                   eval_fun_params_labels = ['power', 'value'],

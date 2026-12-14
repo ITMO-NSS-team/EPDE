@@ -364,7 +364,11 @@ class TestTheConstant:
 
     def test_an_undominated_constant_leaves_as_a_sibling(self, uv_pool, monkeypatch):
         monkeypatch.setattr(plain_fit, '_dominates', lambda a, b, attrs: False)
-        system = _run(_fresh(uv_pool))
+        # Default constant_token=True runs a single fit with zero siblings.
+        single = _run(_fresh(uv_pool))
+        assert plain_fit.take_siblings(single) == []
+        # Legacy constant_token=False evaluates S and S+{1} and hands over siblings.
+        system = _run(_fresh(uv_pool), system_rps_params={'constant_token': False})
         siblings = plain_fit.take_siblings(system)
         assert 1 <= len(siblings) <= 3, 'two equations, at most two versions each'
         assert plain_fit.take_siblings(system) == []
@@ -611,7 +615,7 @@ class TestTheCrossover:
         assert lengths == {3, 4} and cores > 0
 
     def test_other_modes_keep_the_parents_lengths(self, uv_pool):
-        lengths, cores = _offspring_lengths(uv_pool, range(20))
+        lengths, cores = _offspring_lengths(uv_pool, range(20), system_rps_mode='repair')
         assert lengths == {4} and cores == 0
 
 
@@ -776,14 +780,14 @@ class TestPrunedSupports:
 
     def test_round_off_zeros_cannot_leave_a_reducible_support(self, cubic_on_sinusoid,
                                                               monkeypatch):
-        # Both versions, S and S+{1}, keep u'' u' at round-off: both are refused.
+        # Under default constant_token=True, only S is evaluated and refused.
         refused = _recording_refusals(monkeypatch, plain_fit)
         host, coeff_calc = _host_and_coeffs()
         with using_config(**PLAIN):
             versions = plain_fit._versions(cubic_on_sinusoid, 5, coeff_calc, {}, host, {})
         assert versions == []
         _, round_off = _cubic_supports(cubic_on_sinusoid)
-        assert refused == [round_off, round_off]
+        assert refused == [round_off]
 
     def test_nor_in_assignment_mode(self, cubic_on_sinusoid, monkeypatch):
         from epde.operators.common import system_target_selection

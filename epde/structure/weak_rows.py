@@ -288,6 +288,12 @@ class WindowRows:
         cached = self._columns.get(cache_key)
         if cached is not None:
             return cached
+        factors = getattr(term, 'structure', None)
+        if (factors is not None and len(factors) == 1
+                and getattr(factors[0], 'status', {}).get('standalone_only', False)):
+            out = {key: np.ones(self._plan(key, slot).rows) for key in self.keys}
+            self._columns[cache_key] = out
+            return out
         out = {}
         for key in self.keys:
             fields = self.fields[key]
@@ -333,7 +339,9 @@ class WeakRows(WindowRows):
         label = None if term is None else term_value_key(term)
         cache_key = (key, slot, label)
         if cache_key not in self._varying_columns:
-            if term is None:
+            factors = None if term is None else getattr(term, 'structure', None)
+            if term is None or (factors is not None and len(factors) == 1
+                                and getattr(factors[0], 'status', {}).get('standalone_only', False)):
                 symbolic, factors = WF.WeakTerm([], (0,) * fields.D), {}
                 constant = np.ones(plan.rows)
             else:

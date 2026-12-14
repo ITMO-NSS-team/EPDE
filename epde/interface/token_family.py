@@ -99,7 +99,7 @@ class TokenFamily(object):
     def set_status(self, demands_equation=False, meaningful=False,
                    s_and_d_merged=True, unique_specific_token=False,
                    unique_token_type=False, requires_grid=False, non_default_power=False,
-                   available_at_origin=False) -> None:
+                   available_at_origin=False, standalone_only=False) -> None:
         """
         Set the status of the elements of the token family; 
 
@@ -128,6 +128,8 @@ class TokenFamily(object):
             raise ValueError('available_at_origin must be a boolean.')
         if available_at_origin:
             self.status['available_at_origin'] = True
+        if standalone_only:
+            self.status['standalone_only'] = True
 
     def set_params(self, tokens, token_params, equality_ranges, derivs_solver_orders=None,
                    param_grids: dict = None) -> None:
@@ -406,6 +408,8 @@ class TokenFamily(object):
         A token can vary between records even if it is constant within each one.
         """
         assert self.params_set
+        if self.status.get('standalone_only'):
+            return
         manager = global_var.samples_manager
         active_ids = [] if manager is None else manager.trajecatoryIDs
         if not active_ids:
@@ -639,7 +643,8 @@ class TFPool(object):
         return overview
 
     def families_cardinality(self, meaningful_only: bool = False,
-                             token_status: Union[dict, None] = None, derivs_only: bool = False):
+                             token_status: Union[dict, None] = None, derivs_only: bool = False,
+                             exclude_standalone: bool = False):
         """
         Getting number of free place for creating new factors for each token family
 
@@ -647,19 +652,20 @@ class TFPool(object):
             meaningful_only (`boolean`): using only meaningful families
             token_status (`dict`): information about usage of all tokens that belong to all families of the class
             derivs_only (`boolean`): count only derivative tokens (see ``TokenFamily.cardinality``)
+            exclude_standalone (`boolean`): zero out families marked ``standalone_only`` (cannot combine in products)
 
         Returns:
             numpy.array with integer values (number of free place in each `self.families`)
         """
-        if meaningful_only:
-            return np.array([family.cardinality(token_status, derivs_only=derivs_only)
-                             for family in self.families_meaningful])
-        else:
-            return np.array([family.cardinality(token_status, derivs_only=derivs_only)
-                             for family in self.families])
+        fams = self.families_meaningful if meaningful_only else self.families
+        return np.array([
+            0 if (exclude_standalone and family.status.get('standalone_only'))
+            else family.cardinality(token_status, derivs_only=derivs_only)
+            for family in fams
+        ])
 
     def create(self, label=None, create_meaningful: bool = False, token_status=None,
-               create_derivs: bool = False, **kwargs) -> Union[str, Factor]:
+               create_derivs: bool = False, exclude_standalone: bool = False, **kwargs) -> Union[str, Factor]:
         """
         Create token from family for current running
 
@@ -671,13 +677,16 @@ class TFPool(object):
                 The family is then drawn among those that can still offer a derivative token, in
                 proportion to how many they can offer: a family without one (grids, trigonometric
                 functions, the variable itself) cannot serve the draw.
+            exclude_standalone (`boolean`): omit ``standalone_only`` families (e.g. unit constant `'1'`)
+                when drawing multiplicative factors.
 
         Returns:
             created `Factor`
         """
         if label is None:
             if create_meaningful:
-                cardinality = self.families_cardinality(True, token_status, derivs_only=create_derivs)
+                cardinality = self.families_cardinality(True, token_status, derivs_only=create_derivs,
+                                                        exclude_standalone=exclude_standalone)
                 if np.sum(cardinality) == 0:
                     raise ValueError(
                         'Tring to create a term from an empty pool')
@@ -691,9 +700,12 @@ class TFPool(object):
                                                                             self.families_demand_equation],
                                                                 **kwargs)
             else:
-                cardinality = self.families_cardinality(False, token_status, derivs_only=create_derivs)
-                if create_derivs and np.sum(cardinality) == 0:
-                    raise ValueError('No family can offer a derivative token for the term')
+                cardinality = self.families_cardinality(False, token_status, derivs_only=create_derivs,
+                                                        exclude_standalone=exclude_standalone)
+                if np.sum(cardinality) == 0:
+                    if create_derivs:
+                        raise ValueError('No family can offer a derivative token for the term')
+                    raise ValueError('No family can offer an additional factor for the term')
                 probabilities = cardinality / np.sum(cardinality)
                 return np.random.choice(a=self.families,
                                         p=probabilities).create(label=None,

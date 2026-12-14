@@ -176,6 +176,8 @@ def _decay_records(rate, offset=0.0):
 
 
 def _joint_adapter(records=None, *, retain_cache=False, **options):
+    rps_params = {'variable_order_seed': 11, 'fill_probability': 0.0}
+    rps_params.update(options.pop('system_rps_params', {}))
     return epde.EpdeMultisample(
         records, use_solver=False, device='cpu', engine='nsga2',
         config={'runtime': {'free_tensor_cache_after_fit': not retain_cache}},
@@ -184,7 +186,7 @@ def _joint_adapter(records=None, *, retain_cache=False, **options):
         default_preprocessor_type='FD', boundary_width=0,
         equation_terms_max_number=2, equation_factors_max_number=1,
         data_fun_pow=1, deriv_fun_pow=1, population_size=4, training_epochs=2,
-        system_rps_params={'variable_order_seed': 11, 'fill_probability': 0.0},
+        system_rps_params=rps_params,
         verbose_params={'show_iter_idx': False}, **options)
 
 
@@ -332,7 +334,8 @@ def test_per_record_front_matches_all_fitted_siblings_before_population_selectio
         return hand_over(system, siblings)
     monkeypatch.setattr(plain_fit, '_hand_over', observe)
     monkeypatch.setattr(plain_fit._CachedVersion, 'restore', observe_restore)
-    with _joint_adapter(samples, multisample_discrepancy='per_record') as search:
+    with _joint_adapter(samples, multisample_discrepancy='per_record',
+                        system_rps_params={'constant_token': False}) as search:
         np.random.seed(11)
         search.fit(derivs=derivatives, max_deriv_order=(1,))
         assert evaluated and restored

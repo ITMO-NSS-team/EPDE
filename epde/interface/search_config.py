@@ -332,8 +332,8 @@ class SearchSpaceConfig:
     equation_factors_max_number: Union[int, dict] = 1
     rps_amplification_cap: float = 100.0
     tokens: tuple = ()
-    system_rps_mode: str = 'repair'
-    system_rps_params: dict = field(default_factory=dict)
+    system_rps_mode: str = 'plain'
+    system_rps_params: dict = field(default_factory=lambda: dict(SYSTEM_RPS_PARAMS['plain']))
 
 
 #: How a system's right parts are chosen; see
@@ -348,7 +348,8 @@ SYSTEM_RPS_PARAMS = {
     'plain': {'fill_probability': 'auto', 'fill_beam_width': 1000, 'fill_top': 20,
               'fill_prune_alpha': 0.3, 'fill_levels': 'all', 'product_rule_decline': 'auto',
               'variable_order': 'auto', 'variable_order_seed': None, 'plain_target': 'auto',
-              'factor_move_probability': 'auto', 'target_axes': None, 'invariant_terms': 'keep'},
+              'factor_move_probability': 'auto', 'target_axes': None, 'invariant_terms': 'keep',
+              'constant_token': True},
 }
 assert tuple(SYSTEM_RPS_PARAMS) == SYSTEM_RPS_MODES
 #: ``'plain'`` mode's ``'auto'`` settings: ``'universal'`` under
@@ -613,6 +614,8 @@ def check_plain_params(params) -> None:
     target = params['plain_target']
     if not (isinstance(target, bool) or (isinstance(target, str) and target == 'auto')):
         refuse('plain_target', "a bool or 'auto'")
+    if not isinstance(params['constant_token'], bool):
+        refuse('constant_token', 'a bool')
     seed = params['variable_order_seed']
     if not (seed is None or (isinstance(seed, Integral) and not isinstance(seed, bool))):
         refuse('variable_order_seed', 'an int or None')
@@ -1917,6 +1920,35 @@ def load_search_config(user_config=None, overrides=None) -> SearchConfig:
     if (not resolved['objectives']['multiobjective_mode'] and 'engine' not in overrides
             and 'engine' not in file_layer.get('evolution', {})):
         resolved['evolution']['engine'] = 'single_objective'
+
+    # Default system_rps_mode is 'plain'. When the caller omitted system_rps_mode
+    # and explicitly selected a legacy mode incompatible with 'plain' (solver,
+    # single-objective, non-instability second objective, or non-physical sparsity
+    # like LASSO), resolve to 'repair' rather than failing; explicit 'plain'
+    # still raises in _check_types / check_plain_sparsity.
+    rps_supplied = ('system_rps_mode' in overrides
+                    or 'system_rps_mode' in file_layer.get('search_space', {}))
+    if not rps_supplied:
+        raw_sparsity = resolved['objectives']['sparsity_cls']
+        try:
+            sp_cls = resolve_sparsity(raw_sparsity) if raw_sparsity is not None else resolve_sparsity('vwsr')
+            non_physical_sparsity = not getattr(sp_cls, 'fits_physical_scale', False)
+        except ValueError:
+            non_physical_sparsity = False
+        raw_second = resolved['objectives']['second_objective']
+        raw_second = METRIC_ALIASES.get('second_objective', {}).get(raw_second, raw_second)
+        if (resolved['solver']['use_solver']
+                or not resolved['objectives']['multiobjective_mode']
+                or (raw_second is not None and raw_second != 'instability')
+                or non_physical_sparsity):
+            resolved['search_space']['system_rps_mode'] = 'repair'
+            if ('system_rps_params' not in overrides
+                    and 'system_rps_params' not in file_layer.get('search_space', {})):
+                resolved['search_space']['system_rps_params'] = {}
+    elif ('system_rps_params' not in overrides
+          and 'system_rps_params' not in file_layer.get('search_space', {})
+          and resolved['search_space']['system_rps_mode'] != 'plain'):
+        resolved['search_space']['system_rps_params'] = {}
 
     _normalise_metrics(resolved)
     _check_types(resolved)

@@ -234,7 +234,7 @@ class TestTheHooks:
                 copied.append(obj)
             return real_deepcopy(obj, *args)
         monkeypatch.setattr(plain_fit, 'deepcopy', counting_deepcopy)
-        system = _run(_fresh(uv_pool))
+        system = _run(_fresh(uv_pool), system_rps_params={'constant_token': False})
         return system, asked, copied
 
     def test_a_refused_sibling_is_never_copied(self, uv_pool, monkeypatch):

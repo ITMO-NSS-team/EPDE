@@ -224,13 +224,18 @@ class Term(ComplexStructure):
         self.structure = [factor,]
         update_token_status(self.occupied_tokens_labels, occupied_by_factor)
 
-        for i in np.arange(1, factors_num):
-            occupied_by_factor, factor = self.pool.create(label=None, create_meaningful=False,
-                                                          token_status=self.occupied_tokens_labels,
-                                                          **kwargs)
+        if not factor.status.get('standalone_only', False):
+            for i in np.arange(1, factors_num):
+                try:
+                    occupied_by_factor, factor = self.pool.create(
+                        label=None, create_meaningful=False,
+                        token_status=self.occupied_tokens_labels,
+                        exclude_standalone=True, **kwargs)
+                except ValueError:
+                    break
 
-            update_token_status(self.occupied_tokens_labels, occupied_by_factor)
-            self.structure.append(factor)
+                update_token_status(self.occupied_tokens_labels, occupied_by_factor)
+                self.structure.append(factor)
         self.structure = filter_powers(self.structure)
 
     @property
@@ -1440,9 +1445,19 @@ class Equation(ComplexStructure):
 
     @property
     def intercept(self):
-        """The fitted intercept (free coefficient) -- the trailing slot of
-        ``weights_final``. Exactly ``0.0`` when the sparsity step regularized
-        it away; see ``Equation._validate_weight_layout``."""
+        """The fitted intercept (free coefficient).
+
+        In plain mode with the standalone unit-constant token ('1') in the search
+        space, returns that term's fitted coefficient when present; otherwise
+        returns the trailing slot ``weights_final[-1]`` (``0.0`` when absent).
+        """
+        tgt = self.target_idx
+        for idx, term in enumerate(self.structure):
+            if idx != tgt:
+                factors = getattr(term, 'structure', None)
+                if (factors is not None and len(factors) == 1
+                        and getattr(factors[0], 'status', {}).get('standalone_only', False)):
+                    return self.weights_final[self.weight_index(idx, tgt)]
         return self.weights_final[-1]
 
     @property
