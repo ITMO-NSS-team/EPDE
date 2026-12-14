@@ -22,7 +22,7 @@ import epde.globals as global_var
 # from epde.structure.domain import Domain
 from epde.interface.token_family import TokenFamily
 from epde.interface.token_frequencies import frequency_grid
-from epde.cache.cache_refactored import uploadSimpleTokens, prepareVarTensor #upload_simple_tokens, prepareVarTensor  # np_ndarray_section,
+from epde.cache.cache import uploadSimpleTokens, prepareVarTensor
 
 from epde.evaluators import CustomEvaluator, EvaluatorTemplate, trigonometric_evaluator, \
      simple_function_evaluator, const_evaluator, const_grad_evaluator, unit_const_evaluator, \

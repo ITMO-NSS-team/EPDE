@@ -38,7 +38,7 @@ import torch
 import epde
 import epde.globals as global_var
 from conftest import using_config
-from epde.cache.cache_refactored import Cache
+from epde.cache.cache import Cache
 from epde.operators.common.fitness import SolverBasedFitness
 from epde.structure.domain import TrajectoriesManager
 

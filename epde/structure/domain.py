@@ -8,7 +8,7 @@ from copy import deepcopy
 from typing import Callable, Tuple, List, Union, Literal, Dict, Optional
 from functools import singledispatchmethod, singledispatch
 
-from epde.cache.cache_refactored import Cache, prepareVarTensor, uploadSimpleTokens, uploadGrids
+from epde.cache.cache import Cache, prepareVarTensor, uploadSimpleTokens, uploadGrids
 from epde.decorators import BoundaryExclusion
 from epde.preprocessing.domain_pruning import DomainPruner
 from epde.structure.evaluation_rows import EvaluationContext

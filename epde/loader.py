@@ -24,7 +24,7 @@ from epde.structure.main_structures import SoEq, Equation, Term
 from epde.interface.token_family import TFPool
 from epde.optimizers.moeadd.moeadd import ParetoLevels
 from epde.optimizers.single_criterion.optimizer import Population
-from epde.cache.cache_refactored import Cache
+from epde.cache.cache import Cache
 
 TYPES = {'SoEq' : SoEq, 'TFPool' : TFPool, 'cache' : Cache,
          'ParetoLevels' : ParetoLevels, 'Population' : Population}    

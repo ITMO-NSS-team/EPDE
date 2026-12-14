@@ -57,7 +57,7 @@ from epde.decorators import BoundaryExclusion
 
 from epde.evaluators import simple_function_evaluator, trigonometric_evaluator
 from epde.supplementary import define_derivatives
-from epde.cache.cache_refactored import Cache # upload_simple_tokens, upload_grids, prepareVarTensor, 
+from epde.cache.cache import Cache
 
 from epde.preprocessing.factory import make_preprocessor
 from epde.preprocessing.preprocessor import PreprocessingPipe
@@ -347,7 +347,7 @@ class EpdeSearch(object):
             # The grid cache holds a second copy of comparable size, so the
             # tensor cache gets half the budget.
             if mem_for_cache_frac is not None:
-                mem_for_cache_frac = int(mem_for_cache_frac / 2.)
+                mem_for_cache_frac = mem_for_cache_frac / 2.
             else:
                 mem_for_cache_abs = int(mem_for_cache_abs / 2.)
         global_var.tensor_cache.memoryUsageProperties(example_tensor, mem_for_cache_frac, mem_for_cache_abs)

@@ -149,3 +149,90 @@ class TestEndOfFitRelease:
         global_var.release_tensor_cache()
         assert global_var.tensor_cache is cache
         assert cache.max_allowed_tensors == budget
+
+
+class TestMemoryUsageProperties:
+
+    @staticmethod
+    def _fake_vm(total_mib: int, available_mib: int):
+        from types import SimpleNamespace
+        mib = 1024 ** 2
+        return SimpleNamespace(total=total_mib * mib, available=available_mib * mib)
+
+    def test_clamps_percentage_budget_under_low_available_ram(self, monkeypatch):
+        from epde.cache.cache import Cache
+        import epde.cache.cache as cache_mod
+
+        vm = self._fake_vm(total_mib=32768, available_mib=1024)  # 3.1% free RAM
+        monkeypatch.setattr(cache_mod.psutil, 'virtual_memory', lambda: vm)
+        cache = Cache()
+        sample = np.zeros(1000, dtype=np.float64)  # 8,000 bytes
+        with pytest.warns(global_var.EPDEUsageWarning, match='clamping cache budget'):
+            cache.memoryUsageProperties(obj_test_case=sample, mem_for_cache_frac=15)
+        assert cache.available_mem == pytest.approx(0.5 * vm.available)
+        assert cache.available_mem < vm.available
+        assert cache.max_allowed_tensors == int(np.floor(cache.available_mem / sample.nbytes) / 2)
+        assert cache.max_allowed_tensors > 0
+
+    def test_clamps_absolute_budget_under_low_available_ram(self, monkeypatch):
+        from epde.cache.cache import Cache
+        import epde.cache.cache as cache_mod
+
+        vm = self._fake_vm(total_mib=16384, available_mib=512)
+        monkeypatch.setattr(cache_mod.psutil, 'virtual_memory', lambda: vm)
+        cache = Cache()
+        sample = np.zeros(100, dtype=np.float64)
+        with pytest.warns(global_var.EPDEUsageWarning, match='clamping cache budget'):
+            cache.memoryUsageProperties(obj_test_case=sample, mem_for_cache_abs=vm.available * 2)
+        assert cache.available_mem == pytest.approx(0.5 * vm.available)
+        assert cache.max_allowed_tensors > 0
+
+    def test_epde_search_create_domain_succeeds_under_low_available_ram(self, monkeypatch):
+        import epde.cache.cache as cache_mod
+
+        vm = self._fake_vm(total_mib=32768, available_mib=512)  # 1.5% free RAM (< 7.5% default)
+        monkeypatch.setattr(cache_mod.psutil, 'virtual_memory', lambda: vm)
+        with _search(memory_for_cache=15) as search:
+            grid = np.linspace(0, 4 * np.pi, 60)
+            with pytest.warns(global_var.EPDEUsageWarning, match='clamping cache budget'):
+                search.createDomain(grid, boundary_width=5, ID=0)
+            assert global_var.tensor_cache.available_mem == pytest.approx(0.5 * vm.available)
+            assert global_var.tensor_cache.max_allowed_tensors > 0
+
+    def test_recalculation_on_populated_cache_handles_empty_leading_subcache(self, monkeypatch):
+        from epde.cache.cache import Cache
+        import epde.cache.cache as cache_mod
+
+        vm = self._fake_vm(total_mib=16384, available_mib=8192)
+        monkeypatch.setattr(cache_mod.psutil, 'virtual_memory', lambda: vm)
+        cache = Cache()
+        tensor = np.ones(256, dtype=np.float64)  # 2,048 bytes
+        cache.memory_default[0] = {}
+        cache.memory_default[1] = {('u', (1.0,)): tensor}
+        cache.memoryUsageProperties(mem_for_cache_abs=2048 * 10)
+        assert cache.max_allowed_tensors == 10
+
+    def test_zero_byte_sample_and_negative_budgets(self, monkeypatch):
+        from epde.cache.cache import Cache
+        import epde.cache.cache as cache_mod
+
+        vm = self._fake_vm(total_mib=8192, available_mib=4096)
+        monkeypatch.setattr(cache_mod.psutil, 'virtual_memory', lambda: vm)
+        cache = Cache()
+        cache.memoryUsageProperties(obj_test_case=np.empty(0, dtype=np.float64), mem_for_cache_abs=1024)
+        assert cache.max_allowed_tensors == 512
+        with pytest.raises(ValueError, match='non-negative'):
+            cache.memoryUsageProperties(obj_test_case=np.ones(4), mem_for_cache_frac=-1)
+        with pytest.raises(ValueError, match='non-negative'):
+            cache.memoryUsageProperties(obj_test_case=np.ones(4), mem_for_cache_abs=-10)
+
+    def test_small_percent_budget_is_not_truncated_to_zero(self, monkeypatch):
+        import epde.cache.cache as cache_mod
+
+        vm = self._fake_vm(total_mib=16384, available_mib=8192)
+        monkeypatch.setattr(cache_mod.psutil, 'virtual_memory', lambda: vm)
+        with _search(memory_for_cache=1) as search:
+            grid = np.linspace(0, 1, 50)
+            search.createDomain(grid, boundary_width=5, ID=0)
+            assert global_var.tensor_cache.available_mem == pytest.approx(0.005 * vm.total)
+            assert global_var.tensor_cache.max_allowed_tensors > 0

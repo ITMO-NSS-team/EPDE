@@ -16,7 +16,7 @@ import torch.nn.functional as F
 # import epde.globals as global_var
 # device = torch.device('cpu') # TODO: make system-agnostic approach
 
-from epde.cache.cache_refactored import Cache
+from epde.cache.cache import Cache
 
 from epde.cache.ctrl_cache import ControlNNContainer
 from epde.supplementary import create_solution_net, AutogradDeriv
@@ -59,7 +59,7 @@ def init_caches(set_grids: bool = False):
     outright. The GPU is only ever used by the solver, so the device is a
     ``solver`` config setting and reaches ``SystemSolverInterface`` instead.
     ``Cache`` keeps its own ``device``/``backend`` parameters for the cupy
-    work sketched at cache_refactored.py:47.
+    work sketched at cache.py:47.
 
     Args:
         set_grids (`bool`): flag about using grid data
