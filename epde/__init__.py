@@ -18,6 +18,10 @@ _EXPORTS = {
     'TrajectoryData': '.interface.data',
     'read_trajectories_csv': '.interface.data',
     'DiscoveryResult': '.interface.results',
+    'MultisampleIntersection': '.multisample',
+    'RecordEvaluator': '.multisample',
+    'StructuralIntersector': '.multisample',
+    'CoefficientIntersector': '.multisample',
 }
 # These modules were also available as attributes of the top-level package.
 _SUBMODULES = (

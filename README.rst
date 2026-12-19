@@ -45,6 +45,10 @@ Supply coordinates in array-axis order. Each observed field has one dimension pe
 coordinate. Multiple trajectories can have different grids and lengths while
 sharing axis names, variables, and a search configuration.
 
+To compare a common structure with local, grouped or shared coefficients,
+see the `multisample guide <docs/multisample.md>`_. The optional analysis
+captures plain equations before the pooled fit can remove terms.
+
 .. code-block:: python
 
    import numpy as np

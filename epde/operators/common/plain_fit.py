@@ -583,6 +583,8 @@ def _fit_linear_versions(equation, cap, coeff_calc, coeff_args, host, host_args,
     if features is None:
         return []
     joint = joint_enabled(len(target))
+    analysis = getattr(candidate_history.active_history(), 'analysis', None)
+    observed = []
     finite = []
     for key in target.keys():
         X = np.asarray(features[key], dtype=float)
@@ -590,20 +592,30 @@ def _fit_linear_versions(equation, cap, coeff_calc, coeff_args, host, host_args,
             X = X[:, None]
         y = np.asarray(target[key], dtype=float).reshape(-1)
         sw = np.asarray(gfuncs[key], dtype=float).reshape(-1)
+        if analysis is not None:
+            observed.append((key, X, y, sw))
         if not (np.all(np.isfinite(X)) and np.all(np.isfinite(y))):
-            if joint:
+            if joint and analysis is None:
                 return []
             continue
         finite.append((key, X, y, sw))
-    if not finite:
+    if not finite and not observed:
         return []
-    p = finite[0][1].shape[1]
+    p = (observed or finite)[0][1].shape[1]
     feature_terms = [term for i, term in enumerate(equation.structure) if i != equation.target_idx]
     # system_rps_params['invariant_terms']='refuse': a term an exact invariant of the variables makes redundant
     # stays out of the support, so the fitted version drops it (invariant_terms; every column under 'keep').
     refused = call_with_context(invariant_terms.refused, context, equation, feature_terms)
     cols = [j for j in range(p) if not refused[j]]
     if not cols:
+        return []
+    if analysis is not None and not _subset_reducible(equation.target, feature_terms, cols, False):
+        # A support can be valid on each trajectory even if opposing slopes
+        # cancel in the baseline or the local designs have null directions.
+        # A nonfinite predictor can disappear on deletion. Preserve other
+        # columns for that trajectory until its exact support is known.
+        analysis.offer(equation, feature_terms, cols, observed)
+    if not finite or (joint and len(finite) != len(target)):
         return []
     every_feature = sum(1 << j for j in cols)
     use_const_token = plain_params().get('constant_token', True)

@@ -1478,16 +1478,42 @@ class EpdeSearch(object):
             raise
 
     @search_operation
-    def discover(self, data, *, checkpoint=None, **fit_options):
+    def discover(self, data, *, checkpoint=None, intersection=None, **fit_options):
         """Return detached results. An optional checkpoint saves each completed epoch.
 
         Built-in searches record complete fitted candidates and population
         decisions in ``result.candidate_history``. Inspect ``result.cumulative_front``
         for the full-history comparison. Set ``record_candidate_history=False``
         when constructing the search to turn off this recording.
+
+        For a structure-first comparison of explicit plain equations pass
+        ``intersection=MultisampleIntersection(...)``. The detached
+        ``result.intersection`` includes offered supports before pooling.
         """
         if isinstance(data, (tuple, list)) and not data:
             raise ValueError('Discovery needs at least one trajectory')
+        if intersection is not None:
+            from epde.multisample import MultisampleIntersection
+            if not isinstance(intersection, MultisampleIntersection):
+                raise TypeError('Expected MultisampleIntersection options')
+            if checkpoint is not None:
+                raise ValueError('Intersection captures transient rows. Run without checkpoint.')
+            if (self._config.search_space.system_rps_mode != 'plain'
+                    or not self._config.search_space.system_rps_params.get('constant_token', True)
+                    or not self._config.runtime.record_candidate_history or self._custom_director
+                    or fit_options.get('optimizer') is not None or not self.multiobjective_mode
+                    or self._config.solver.use_solver):
+                raise ValueError('Intersection requires native solver-free multiobjective plain '
+                                 'search with a unit token and candidate history')
+            self._intersection_options = intersection
+            try:
+                self.fit(data=data, **fit_options)
+                return self.result
+            finally:
+                self._intersection_options = None
+                history = getattr(self, '_candidate_history', None)
+                if history is not None:
+                    history.analysis = None
         if checkpoint is None:
             self.fit(data=data, **fit_options)
             return self.result
@@ -1601,6 +1627,10 @@ class EpdeSearch(object):
         self._candidate_history = None
         if self._config.runtime.record_candidate_history and not self._custom_director and optimizer is None:
             self._candidate_history = CandidateHistory(self._config.objectives)
+            if getattr(self, '_intersection_options', None) is not None:
+                from epde.multisample.discovery import _Analysis
+                self._candidate_history.analysis = _Analysis(
+                    self._intersection_options, self._evaluation_context.manager.trajecatoryIDs)
         self.optimizer_init_params['population_instruct'] = {
             "pool": self.pool,
             "terms_number": equation_terms_max_number,

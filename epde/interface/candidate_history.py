@@ -31,6 +31,8 @@ class CandidateHistory:
         self._family_ids = {}
         self._bindings = {}
         self._active_ids = None
+        self.analysis = None
+        self.intersection = None
 
     def _bind(self, system, proposal_id, system_id=None, fit_id=None):
         # Native objects can be mutated, copied and collected within one retry
@@ -100,6 +102,8 @@ class CandidateHistory:
         if system_id is None:
             system_id = self._system_ids[key] = len(self.systems)
             self.systems.append(dict(id=system_id, **record))
+            if getattr(self, 'analysis', None) is not None and not record['stamped']:
+                self.analysis.record(system_id, system)
         return system_id
 
     def fitted(self, system, source):
@@ -145,7 +149,10 @@ class CandidateHistory:
             terminal_front = [terminal_ids[i] for i in _front_positions(records)]
             active_records = [self.systems[i] for i in active_ids]
             active_front = [active_ids[i] for i in _front_positions(active_records)]
-        return deepcopy(dict(supports=self.supports, proposals=self.proposals, systems=self.systems,
+        if getattr(self, 'analysis', None) is not None:
+            self.intersection = self.analysis.report()
+        extra = {} if getattr(self, 'intersection', None) is None else {'intersection': self.intersection}
+        return deepcopy(dict(**extra, supports=self.supports, proposals=self.proposals, systems=self.systems,
                              events=self.events, cumulative_front_ids=cumulative,
                              terminal_ids=terminal_ids, terminal_front_ids=terminal_front,
                              active_ids=active_ids, active_front_ids=active_front))

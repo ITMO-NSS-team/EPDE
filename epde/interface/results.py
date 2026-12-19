@@ -163,6 +163,11 @@ class DiscoveryResult:
         systems = self.candidate_history['systems']
         return [systems[i] for i in self.candidate_history['cumulative_front_ids']]
 
+    @property
+    def intersection(self):
+        """Per-target structures and sharing tiers, or None without an opt-in comparison."""
+        return (self.candidate_history or {}).get('intersection')
+
     def as_dict(self):
         return dict(schema_version=2, **_map_numbers({k: getattr(self, k) for k in self.__dataclass_fields__}))
 
