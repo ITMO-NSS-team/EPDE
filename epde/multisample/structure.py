@@ -18,8 +18,14 @@ class StructuralIntersector:
     """
 
     @staticmethod
-    def intersect(records, *, aggregation="full"):
-        """Use all coordinates unless a worst-record objective was specified a priori."""
+    def intersect(records, *, aggregation="full", include_size=True):
+        """Return both the inclusion-minimal front and the full witness front.
+
+        For complexity-free objectives pass include_size=False and read
+        full_front. Use the same objective layout for every record.
+        """
+        if not isinstance(include_size, bool):
+            raise TypeError("include_size must be boolean")
         if aggregation not in ("full", "worst_record"):
             raise ValueError("Choose full or worst_record for objective reporting")
         if not records:
@@ -60,7 +66,7 @@ class StructuralIntersector:
                 states[support] = "witness"
                 values = (tuple(max(col) for col in zip(*scores)) if aggregation == "worst_record"
                           else tuple(v for entry in scores for v in entry))
-                objectives[support] = (len(support), *values)
+                objectives[support] = (len(support), *values) if include_size else values
 
         # Minimality among witnesses differs from a proof over all subsets.
         # Traverse the smaller of observed sets and the strict power set.
@@ -97,11 +103,14 @@ class StructuralIntersector:
             accepted = {h for h, row in rows.items() if row['status'] == 'witness'}
             record_conflicts[key] = tuple((g, h) for h, row in rows.items()
                                           if row['status'] == 'excluded' for g in below(h, accepted))
-        front = []
-        if minimal:
-            mask = nondominated_mask(np.asarray([objectives[h] for h in minimal], dtype=float))
-            front = [h for h, keep in zip(minimal, mask) if keep]
+        def pareto(keys):
+            if not keys:
+                return ()
+            mask = nondominated_mask(np.asarray([objectives[h] for h in keys], dtype=float))
+            return tuple(h for h, keep in zip(keys, mask) if keep)
+
         return dict(states=states, diagnostics=diagnostics, objectives=objectives,
                     minimal=tuple(minimal), provisional=tuple(provisional),
-                    front=tuple(front), nesting_conflicts=tuple(conflicts),
+                    front=pareto(minimal), full_front=pareto(objectives),
+                    nesting_conflicts=tuple(conflicts),
                     record_nesting_conflicts=record_conflicts)

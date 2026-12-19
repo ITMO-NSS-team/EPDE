@@ -82,8 +82,18 @@ def test_native_two_records_keep_opposing_slopes_and_portable_ids(tmp_path, form
     t = np.linspace(0., 3., 121)
     data = [TrajectoryData({'t': t}, {'u': 2. + sign*t}, trajectory_id=key)
             for key, sign in [('descending', -1), ('ascending', 1)]]
+    def sensor_map(key, equations):
+        equation, = equations
+        assert equation['X'].shape[1] == len(equation['coefficients'])
+        if key == 'ascending':
+            return None
+        # A two-row test chart with one shared sensor.
+        residual = (equation['X'] @ equation['coefficients'] - equation['y'])[0]
+        return [residual, residual], [[1], [1]], 0.
+
     options = MultisampleIntersection(share=lambda var, term: term[0]['label'] != '1',
-                                      probe_deletions=True)
+                                      probe_deletions=True, include_size=False,
+                                      system_measurements=sensor_map)
     with EpdeSearch(default_preprocessor_type='FD', system_rps_mode='plain', engine='nsga2',
                     system_rps_params={'constant_token': True, 'variable_order_seed': 7},
                     multisample_mode='joint', evaluation_form=form, boundary_width=4,
@@ -97,6 +107,13 @@ def test_native_two_records_keep_opposing_slopes_and_portable_ids(tmp_path, form
     report = DiscoveryResult.load(path).intersection
     assert report == result.intersection
     assert report['trajectories'] == ['descending', 'ascending']
+    assert not report['include_size']
+    assert report['system_tests']
+    for row in report['system_tests']:
+        assert not result.candidate_history['systems'][row['system_id']]['stamped']
+        one, two = row['records']
+        assert one['test']['rank'] == 1 and one['test']['rows'] == 2
+        assert two['test']['reason'] == 'missing_system_map'
     chart, = report['charts']
     unit, = [j for j, t in enumerate(chart['terms']) if t[0]['label'] == '1']
     intercept, = [s for s in chart['supports'] if s['columns'] == [unit]]

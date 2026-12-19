@@ -1,5 +1,6 @@
 """Opt-in native discovery of shared supports on EPDE's actual measurement rows."""
 from dataclasses import dataclass
+from copy import deepcopy
 import json
 from typing import Callable, Mapping, Optional
 
@@ -7,6 +8,7 @@ import numpy as np
 
 from .fit import CoefficientIntersector, RecordEvaluator, exact_fraction
 from .structure import StructuralIntersector
+from .coupled import coupled_test
 
 
 @dataclass(frozen=True)
@@ -22,14 +24,26 @@ class MultisampleIntersection:
     share(variable, term) selects complete factor lists to share in the
     optional partial tier. groups binds shared columns within groups only.
     The universal tier always requires one vector across all trajectories.
+
+    system_measurements(trajectory, equations) supplies one affine map for
+    each complete native system. Return (residual, jacobian, sensor_radius)
+    or None. Use a simultaneous bound in the original sensor space because
+    discovery has already seen these observations. This separate diagnostic
+    does not replace per-equation fits or filter the native population.
     """
     radii: Optional[Mapping] = None
     share: Optional[Callable] = None
     groups: Optional[Mapping] = None
     calibration: Optional[Callable] = None
     probe_deletions: bool = False
+    include_size: bool = True
+    system_measurements: Optional[Callable] = None
 
     def __post_init__(self):
+        if self.system_measurements is not None and not callable(self.system_measurements):
+            raise TypeError("system_measurements must supply a system map")
+        if not isinstance(self.include_size, bool):
+            raise TypeError("include_size must be boolean")
         if self.radii is not None and self.calibration is not None:
             raise ValueError("Choose radii or a calibration callback")
         if self.share is not None and not callable(self.share):
@@ -68,6 +82,7 @@ class _Analysis:
         self.keys = tuple(keys)
         self.rows = EquationRows()
         self.charts = {}
+        self.system_tests = []
         if options.radii is not None and not set(options.radii) <= set(self.keys):
             raise ValueError("Unknown trajectory in radii")
         if options.groups is not None and set(options.groups) != set(self.keys):
@@ -95,8 +110,39 @@ class _Analysis:
 
     def record(self, system_id, system):
         self.rows.record(system_id, system)
-        for design in self.rows.equations(system_id):
+        designs = self.rows.equations(system_id)
+        for design in designs:
             self._add(design, "fitted", system_id)
+        if self.options.system_measurements is not None:
+            self._test_system(system_id, designs, system)
+
+    def _test_system(self, system_id, designs, system):
+        from epde.interface.results import _equation
+        by_key = {key: [] for key in self.keys}
+        for design, fitted in zip(designs, system.vals, strict=True):
+            coefficients = [t['coefficient'] for t in _equation(fitted)['terms']]
+            if len(design.features) > len(coefficients):
+                coefficients.append(float(fitted.weights_final[-1]))
+            if len(coefficients) != len(design.features):
+                raise ValueError("Coefficient and design column counts disagree")
+            for key, X, y, weights in design.samples:
+                if all(np.isfinite(v).all() for v in (X, y, weights, coefficients)):
+                    by_key[key].append(dict(variable=design.variable, target=deepcopy(design.target),
+                                            features=deepcopy(design.features), X=X, y=y,
+                                            weights=weights, coefficients=tuple(coefficients)))
+        records = []
+        for key, rows in by_key.items():
+            if len(rows) != len(designs):
+                test = dict(status='unresolved', reason='missing_rows')
+            else:
+                chart = self.options.system_measurements(key, tuple(rows))
+                if chart is None:
+                    test = dict(status='unresolved', reason='missing_system_map')
+                else:
+                    residual, jacobian, radius = chart
+                    test = coupled_test(residual, jacobian, radius=radius)
+            records.append(dict(trajectory=key, test=test))
+        self.system_tests.append(dict(system_id=system_id, records=records))
 
     def _inspect(self, design, columns, children):
         policy, records = self.options, {}
@@ -181,8 +227,10 @@ class _Analysis:
             for name, states in tiers.items():
                 # Already joint feasibility verdicts. Preserve every individual
                 # residual coordinate, including ties, in trajectory order.
-                result = StructuralIntersector.intersect({'panel': states})
-                view = {tag: [ids[h] for h in result[tag]] for tag in ('minimal','provisional','front')}
+                result = StructuralIntersector.intersect({'panel': states},
+                                                        include_size=self.options.include_size)
+                view = {tag: [ids[h] for h in result[tag]]
+                        for tag in ('minimal', 'provisional', 'front', 'full_front')}
                 view['nesting_conflicts'] = [[ids[g], ids[h]] for g,h in result['nesting_conflicts']]
                 for h, obj in result['objectives'].items():
                     rows[ids[h]]['fits'][name]['objectives'] = list(obj)
@@ -190,5 +238,6 @@ class _Analysis:
             charts.append(dict(variable=variable, target=json.loads(target),
                                terms=[json.loads(t) for t in terms], supports=rows, tiers=summary))
         return _json_value(dict(trajectories=list(self.keys), charts=charts,
+                                system_tests=self.system_tests, include_size=self.options.include_size,
                                 groups=([self.options.groups[k] for k in self.keys]
                                         if self.options.groups is not None else None)))

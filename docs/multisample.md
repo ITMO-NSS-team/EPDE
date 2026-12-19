@@ -58,8 +58,11 @@ In this version, run the analysis without a checkpoint. Existing searches withou
   A structure observed only before fitting or by deletion can have an empty ID list.
 
 Each chart has one variable and one target. Each tier has its own inclusion minima and Pareto front.
-Read `chart["tiers"][tier]["front"]` as indices into `chart["supports"]`.
-The native front compares support size and every recorded normalized residual at the returned witness.
+Both front fields index `chart["supports"]`.
+Read `chart["tiers"][tier]["full_front"]` for the nondominated set across **all** witnesses.
+The historical `front` compares the inclusion minima only. A larger support can improve a residual and reach `full_front`.
+By default both compare support size and every recorded normalized residual at the returned witness.
+Set `include_size=False` to compare only the supplied residual coordinates.
 These values describe one feasible point. They need not minimize the worst residual.
 `result.front` and `result.cumulative_front` retain the original search objectives.
 Use `result.save(path)` and `DiscoveryResult.load(path)` to preserve both reports.
@@ -116,8 +119,8 @@ Derive the radius independently from the sensor, sampling design or an appropria
 Estimated variance and correlated windows require a calibrated uncertainty model.
 The package does not infer a universal noise level from a fitted residual.
 An affine error map represents the specified measurement model. A local linearization does not certify the full nonlinear observation map.
-For a common correction across several equations, construct a single stacked block and align the latent columns explicitly.
-Native per-target reports do not certify a coupled correction across equations.
+For a common correction across several equations, use the system map below.
+The per-target and common-correction tests address different claims.
 Dense exact calculations can be expensive for many overlapping windows.
 
 ## Compare archived candidate sets
@@ -126,7 +129,54 @@ Dense exact calculations can be expensive for many overlapping windows.
 Each entry has a `status` and each witness supplies its full `objectives` vector.
 Keep the same target, units and objective ordering throughout.
 An absent support is unresolved. A verified exclusion on any record rules out a shared structure.
-The default front uses size and every objective on every record, retaining ties.
+The default objectives use size and every objective on every record, retaining ties.
+Use `StructuralIntersector.intersect(records, include_size=False)["full_front"]` for a complexity-free comparison across all witnesses.
 The explicit `aggregation="worst_record"` option reproduces an older comparison with a different objective definition.
 Never use this summary to filter the full-vector front.
 A smaller observed set of witnesses does not establish a unique governing law.
+
+## Test one correction across all equations
+
+Each column of `jacobian` names one physical source of error. Reuse its column across equations and overlapping windows.
+The solver finds the shortest correction satisfying `J e = -r`. It uses exact arithmetic on the supplied binary64 values.
+This tests the affine model only. Rank is algebraic on those inputs. An off-range residual stays unresolved.
+
+```python
+from epde import NoiseScale, coupled_test
+
+# Independent paired readings, prewhitened to equal variance.
+scale = NoiseScale.from_pairs([2., 4.], [0., 2.])
+# Here the physical experiment specifies a family risk of one in twenty.
+# The two entries index the original sensor coordinates, including repeats only once.
+radius = scale.radius(2, risk=1/20)
+aligned = coupled_test([1., 1.], [[1., 0.], [1., 0.]],
+                       radius=radius, return_correction=True)
+opposed = coupled_test([1., -1.], [[1., 0.], [1., 0.]], radius=radius)
+assert aligned["exact_correction"] == ["-1", "0"]
+assert opposed["reason"] == "outside_affine_range"
+```
+
+For two independent Gaussian readings with equal covariance, the mean and half-difference are independent.
+The mean squared half-difference estimates the variance **of the mean**.
+Whiten using a fixed noise shape first. Use the independent contrast rank for the degrees of freedom.
+Separate trajectories with different initial states are not repeated readings.
+One uncalibrated recording cannot separate arbitrary smooth drift from the signal.
+Identical readings do not establish zero error. Use independent sensor information or keep the test unresolved.
+
+For a fixed hypothesis independent of the tested data, pass `variance=scale.variance, df=scale.df` instead of `radius`.
+The statistic divided by the row rank has an F reference under this Gaussian model.
+Add an explicit `risk` for a decision. For a prespecified family, pass all probabilities to `holm_decisions`, including `None` for missing tests.
+The fixed-hypothesis probability does not account for searching the observations.
+For an adaptive search use one full-dimensional sensor ball shared across candidates.
+Account for multiple recordings in the risk allocation or use a joint sensor chart.
+Each compatible candidate has its own correction. This does not imply one correction works for several different candidates.
+
+To check complete native fits, pass `MultisampleIntersection(system_measurements=make_map)`.
+EPDE calls `make_map(trajectory_id, equations)` once per record and fitted system.
+Each equation supplies `variable`, `target`, `features`, `X`, `y`, `weights` and `coefficients`.
+The columns of `X` follow `coefficients`, including a separate intercept only when present.
+Return `(residual, jacobian, sensor_radius)` or `None` for a missing measurement model.
+For example, stack `X @ coefficients - y` and the corresponding derivatives with respect to the same sensor coordinates.
+The map must apply any row transform to both objects. Include all equations and windows.
+Read `result.intersection["system_tests"]` by system ID and trajectory.
+This analysis uses the native fitted coefficients. It does not refit the system, transfer a local correction, or filter the search.

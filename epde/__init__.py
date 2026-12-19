@@ -22,6 +22,9 @@ _EXPORTS = {
     'RecordEvaluator': '.multisample',
     'StructuralIntersector': '.multisample',
     'CoefficientIntersector': '.multisample',
+    'coupled_test': '.multisample',
+    'NoiseScale': '.multisample',
+    'holm_decisions': '.multisample',
 }
 # These modules were also available as attributes of the top-level package.
 _SUBMODULES = (
